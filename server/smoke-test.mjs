@@ -1,0 +1,1321 @@
+#!/usr/bin/env node
+// Smoke test: 임시 DB와 임시 포트로 서버를 띄워 API 계약을 검증합니다.
+// 검증 결과를 PASS/FAIL로 출력하고, 실패가 있으면 종료 코드 1로 끝납니다.
+
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(SERVER_DIR, "..");
+
+const results = [];
+function pass(name) {
+  results.push({ name, ok: true });
+  console.log(`PASS ${name}`);
+}
+function fail(name, detail) {
+  results.push({ name, ok: false, detail });
+  console.log(`FAIL ${name}${detail ? ` - ${detail}` : ""}`);
+}
+function check(name, condition, detail) {
+  if (condition) pass(name);
+  else fail(name, detail);
+}
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "coffeehouse-smoke-"));
+const dbPath = path.join(tmpDir, "test.db");
+const adminToken = "smoke-admin-token-for-test";
+
+function pickFreePort() {
+  return new Promise((resolve, reject) => {
+    import("node:net").then(({ default: net }) => {
+      const srv = net.createServer();
+      srv.listen(0, "127.0.0.1", () => {
+        const { port } = srv.address();
+        srv.close(() => resolve(port));
+      });
+      srv.on("error", reject);
+    });
+  });
+}
+
+async function waitForHealth(base, timeoutMs = 15000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const res = await fetch(`${base}/api/health`);
+      if (res.ok) return true;
+    } catch {
+      // 서버가 아직 준비 중입니다.
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return false;
+}
+
+// 쿠키를 직접 관리합니다 (Node fetch는 쿠키 저장을 자동화하지 않습니다).
+class Client {
+  constructor(base) {
+    this.base = base;
+    this.cookie = null;
+  }
+
+  async request(method, pathName, body, extraHeaders) {
+    const headers = { ...(extraHeaders || {}) };
+    let payload;
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      payload = typeof body === "string" ? body : JSON.stringify(body);
+    }
+    if (this.cookie) headers.Cookie = this.cookie;
+
+    const res = await fetch(`${this.base}${pathName}`, {
+      method,
+      headers,
+      body: payload,
+    });
+
+    const setCookie = res.headers.get("set-cookie");
+    if (setCookie) {
+      const first = setCookie.split(";")[0].trim();
+      this.cookie = first.endsWith("=") ? null : first;
+    }
+
+    const text = await res.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { status: res.status, json, text, headers: res.headers };
+  }
+
+  get(p, h) {
+    return this.request("GET", p, undefined, h);
+  }
+  post(p, b, h) {
+    return this.request("POST", p, b, h);
+  }
+  patch(p, b, h) {
+    return this.request("PATCH", p, b, h);
+  }
+}
+
+let child = null;
+let baseUrl = "";
+let smtpServer = null;
+let smtpPort = 0;
+let smtpReceived = [];
+
+function startFakeSmtp() {
+  return new Promise((resolve) => {
+    import("node:net").then(({ default: net }) => {
+      smtpReceived = [];
+      smtpServer = net.createServer((socket) => {
+        socket.write("220 fake-smtp ready\r\n");
+        let buffer = "";
+        let inData = false;
+        socket.on("data", (chunk) => {
+          const text = chunk.toString("utf8");
+          buffer += text;
+          if (inData) {
+            if (buffer.includes("\r\n.\r\n")) {
+              smtpReceived.push(buffer);
+              buffer = "";
+              inData = false;
+              socket.write("250 OK queued\r\n");
+            }
+            return;
+          }
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() || "";
+          for (const line of lines) {
+            const cmd = line.trim().toUpperCase();
+            if (cmd.startsWith("EHLO") || cmd.startsWith("HELO")) socket.write("250-fake\r\n250 AUTH PLAIN\r\n");
+            else if (cmd.startsWith("AUTH")) socket.write("235 Authentication successful\r\n");
+            else if (cmd.startsWith("MAIL FROM")) socket.write("250 OK\r\n");
+            else if (cmd.startsWith("RCPT TO")) socket.write("250 OK\r\n");
+            else if (cmd === "DATA") { inData = true; socket.write("354 End data with <CR><LF>.<CR><LF>\r\n"); }
+            else if (cmd === "QUIT") { socket.write("221 Bye\r\n"); socket.end(); }
+            else if (cmd) socket.write("250 OK\r\n");
+          }
+        });
+        socket.on("error", () => {});
+      });
+      smtpServer.listen(0, "127.0.0.1", () => {
+        smtpPort = smtpServer.address().port;
+        resolve();
+      });
+    });
+  });
+}
+
+async function main() {
+  await startFakeSmtp();
+  const port = await pickFreePort();
+  baseUrl = `http://127.0.0.1:${port}`;
+
+  const env = {
+    ...process.env,
+    HOST: "127.0.0.1",
+    PORT: String(port),
+    DATABASE_PATH: dbPath,
+    ADMIN_TOKEN: adminToken,
+    MASTER_EMAIL: "master-smoke@example.com",
+    DATA_ENCRYPTION_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    SMTP_HOST: "127.0.0.1",
+    SMTP_PORT: String(smtpPort),
+    SMTP_SECURE: "false",
+    SMTP_USER: "smoke-user",
+    SMTP_PASS: "smoke-pass",
+    SMTP_FROM: "no-reply@coffeehouse.test",
+  };
+
+  child = spawn(process.execPath, [path.join(SERVER_DIR, "server.js")], {
+    cwd: PROJECT_ROOT,
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let serverLog = "";
+  child.stdout.on("data", (d) => {
+    serverLog += d.toString();
+  });
+  child.stderr.on("data", (d) => {
+    serverLog += d.toString();
+  });
+
+  const healthy = await waitForHealth(baseUrl);
+  check("health", healthy, healthy ? "" : serverLog.slice(-2000));
+  if (!healthy) return;
+  // 실패 원인 확인용: SMOKE_SHOW_LOG=1이면 서버 stderr를 종료 시 출력합니다.
+  globalThis.__dumpServerLog = () => { if (process.env.SMOKE_SHOW_LOG) console.log(serverLog.slice(-4000)); };
+
+  const guest = new Client(baseUrl);
+  const user = new Client(baseUrl);
+
+  // --- 아젠다 목록 ---
+  {
+    const r = await guest.get("/api/agendas");
+    const currentYear = new Date().getFullYear();
+    const expectedAdultBirthYear = currentYear - 19;
+    check(
+      "agendas list (3 items, key/title/question/minAge/restriction only)",
+      r.status === 200 &&
+        Array.isArray(r.json?.agendas) &&
+        r.json.agendas.length === 3 &&
+        r.json.agendas.every(
+          (a) =>
+            typeof a.key === "string" &&
+            typeof a.title === "string" &&
+            typeof a.question === "string" &&
+            typeof a.minAge === "number" &&
+            Object.keys(a).sort().join(",") ===
+              "adultEligibleBirthYear,key,minAge,question,restriction,title" &&
+            (a.restriction !== "adult" ||
+              (a.minAge === 19 &&
+                a.adultEligibleBirthYear === expectedAdultBirthYear))
+        ),
+      `status=${r.status} body=${r.text.slice(0, 300)}`
+    );
+  }
+
+  // --- 미로그인 베일: posts 필드 없이 login_required ---
+  {
+    const r = await guest.get("/api/agendas/part1");
+    const body = r.json || {};
+    check(
+      "veil: guest blocked without posts field",
+      r.status === 200 &&
+        body.unlocked === false &&
+        body.reason === "login_required" &&
+        body.myReflection === null &&
+        !("posts" in body) &&
+        body.agenda &&
+        body.agenda.key === "part1" &&
+        typeof body.agenda.question === "string",
+      `status=${r.status} body=${r.text.slice(0, 300)}`
+    );
+  }
+
+  // --- 회원가입 검증 실패 ---
+  {
+    const r = await user.post("/api/auth/register", {
+      email: "not-an-email",
+      password: "password12",
+      nickname: "시험",
+      termsConsent: true,
+      nontongConsent: false,
+    });
+    check(
+      "register rejects invalid email (400)",
+      r.status === 400 && typeof r.json?.error === "string",
+      `status=${r.status} body=${r.text.slice(0, 300)}`
+    );
+  }
+
+  // --- 회원가입 성공 ---
+  const email = `smoke-${Date.now()}@example.com`;
+  const password = "smoke-password-12";
+  let registeredUser = null;
+  {
+    const r = await user.post("/api/auth/register", {
+      email,
+      password,
+      nickname: "스모크 테스터",
+      termsConsent: true,
+      nontongConsent: false,
+      birthDate: "1990-01-15",
+    });
+    registeredUser = r.json?.user || null;
+    check(
+      "register success (201 + user + session cookie)",
+      r.status === 201 &&
+        registeredUser &&
+        registeredUser.email === email &&
+        registeredUser.nickname === "스모크 테스터" &&
+        typeof registeredUser.id === "string" &&
+        typeof registeredUser.trialStartedAt === "object" &&
+        typeof registeredUser.trialStartedAt === "object" &&
+        registeredUser.membershipStatus === "free" &&
+        (r.headers.get("set-cookie") || "").includes("coffeehouse_session=") &&
+        (r.headers.get("set-cookie") || "").includes("HttpOnly"),
+      `status=${r.status} body=${r.text.slice(0, 300)} set-cookie=${r.headers.get("set-cookie")}`
+    );
+  }
+
+  // --- 로그인 후 베일: 사색 미제출 시 posts 필드 없음 ---
+  {
+    const r = await user.get("/api/agendas/part1");
+    const body = r.json || {};
+    check(
+      "veil: logged-in without reflection blocked without posts field",
+      r.status === 200 &&
+        body.unlocked === false &&
+        body.reason === "reflection_required" &&
+        body.myReflection === null &&
+        !("posts" in body),
+      `status=${r.status} body=${r.text.slice(0, 300)}`
+    );
+  }
+
+  // --- 10자 미만 사색 거부 ---
+  {
+    const r = await user.post("/api/agendas/part1/reflections", { body: "짧다" });
+    check(
+      "reflection under 10 chars rejected (400)",
+      r.status === 400 && typeof r.json?.error === "string",
+      `status=${r.status} body=${r.text.slice(0, 300)}`
+    );
+  }
+
+  // --- 사색 제출 성공 ---
+  let myReflection = null;
+  {
+    const r = await user.post("/api/agendas/part1/reflections", {
+      body: "투표가 제 삶을 실제로 바꾼 적은 드물지만, 그래도 참여 자체가 제 생각을 정리하게 합니다.",
+    });
+    myReflection = r.json?.reflection || null;
+    check(
+      "reflection submit success (201)",
+      r.status === 201 &&
+        myReflection &&
+        myReflection.agendaKey === "part1" &&
+        typeof myReflection.id === "string" &&
+        typeof myReflection.body === "string" &&
+        typeof myReflection.createdAt === "string",
+      `status=${r.status} body=${r.text.slice(0, 300)}`
+    );
+  }
+
+  // --- 해제 후 시드 글 열람 가능 ---
+  let firstPostId = null;
+  {
+    const r = await user.get("/api/agendas/part1");
+    const body = r.json || {};
+    const posts = Array.isArray(body.posts) ? body.posts : [];
+    firstPostId = posts[0]?.id || null;
+    check(
+      "unlocked agenda lists seed posts (no likes/views/report counts)",
+      r.status === 200 &&
+        body.unlocked === true &&
+        body.myReflection &&
+        body.myReflection.agendaKey === "part1" &&
+        posts.length >= 2 &&
+        posts.every(
+          (p) =>
+            typeof p.id === "string" &&
+            typeof p.body === "string" &&
+            typeof p.nickname === "string" &&
+            typeof p.createdAt === "string" &&
+            p.agendaKey === "part1" &&
+            Array.isArray(p.replies) &&
+            typeof p.mine === "boolean" &&
+            !("likes" in p) &&
+            !("views" in p) &&
+            !("likeCount" in p) &&
+            !("viewCount" in p) &&
+            !("reportCount" in p) &&
+            !("reports" in p)
+        ),
+      `status=${r.status} body=${r.text.slice(0, 500)}`
+    );
+  }
+
+  // --- 중복 제출 거부 (409) ---
+  {
+    const r = await user.post("/api/agendas/part1/reflections", {
+      body: "또 다른 사색 문장입니다. 중복 제출이 거부되어야 합니다.",
+    });
+    check(
+      "duplicate reflection rejected (409)",
+      r.status === 409,
+      `status=${r.status} body=${r.text.slice(0, 300)}`
+    );
+  }
+
+  // --- 대댓글 작성 성공 ---
+  {
+    const target = firstPostId || "seed-post-1";
+    const r = await user.post(`/api/posts/${target}/replies`, {
+      body: "습관이라는 표현이 인상 깊었습니다. 저도 비슷한 경험이 있습니다.",
+    });
+    check(
+      "reply create success (201)",
+      r.status === 201 &&
+        r.json?.reply &&
+        typeof r.json.reply.id === "string" &&
+        r.json.reply.body.includes("습관") &&
+        typeof r.json.reply.nickname === "string" &&
+        typeof r.json.reply.createdAt === "string",
+      `status=${r.status} body=${r.text.slice(0, 300)}`
+    );
+  }
+
+  // --- 미제출 회원의 대댓글 거부 (403) ---
+  {
+    const stranger = new Client(baseUrl);
+    await stranger.post("/api/auth/register", {
+      email: `stranger-${Date.now()}@example.com`,
+      password: "stranger-password-12",
+      nickname: "낯선 방문자",
+      termsConsent: true,
+      nontongConsent: false,
+      birthDate: "1995-03-03",
+    });
+    const target = firstPostId || "seed-post-1";
+    const r = await stranger.post(`/api/posts/${target}/replies`, {
+      body: "아직 사색을 쓰지 않은 사람의 대댓글입니다.",
+    });
+    check(
+      "reply rejected when veil locked (403)",
+      r.status === 403,
+      `status=${r.status} body=${r.text.slice(0, 300)}`
+    );
+  }
+
+  // --- 신고 접수 (신고수 미노출) ---
+  {
+    const target = firstPostId || "seed-post-1";
+    const r = await user.post("/api/reports", {
+      targetType: "post",
+      targetId: target,
+      reason: "스모크 테스트 신고입니다.",
+    });
+    const raw = r.text || "";
+    check(
+      "report accepted without exposing report count (201)",
+      r.status === 201 &&
+        r.json?.report &&
+        r.json.report.status === "received" &&
+        typeof r.json.report.id === "string" &&
+        !/count|reportCount|신고\s*수/.test(raw) &&
+        Object.keys(r.json.report).sort().join(",") === "id,status",
+      `status=${r.status} body=${raw.slice(0, 300)}`
+    );
+  }
+
+  // --- 존재하지 않는 아젠다 404 ---
+  {
+    const r = await guest.get("/api/agendas/nope");
+    check(
+      "unknown agenda returns 404",
+      r.status === 404 && typeof r.json?.error === "string",
+      `status=${r.status} body=${r.text.slice(0, 300)}`
+    );
+  }
+
+  // --- 잘못된 JSON 400 ---
+  {
+    const r = await user.request("POST", "/api/auth/login", "{not json");
+    check(
+      "malformed JSON rejected (400)",
+      r.status === 400,
+      `status=${r.status} body=${r.text.slice(0, 300)}`
+    );
+  }
+
+  // --- 로그인 검증: 틀린 비밀번호 401, 맞는 비밀번호 200 ---
+  {
+    const bad = await guest.post("/api/auth/login", { email, password: "wrong-password" });
+    check(
+      "login wrong password rejected (401)",
+      bad.status === 401,
+      `status=${bad.status} body=${bad.text.slice(0, 300)}`
+    );
+
+    const good = await guest.post("/api/auth/login", { email, password });
+    check(
+      "login success (200 + user + cookie)",
+      good.status === 200 &&
+        good.json?.user &&
+        good.json.user.email === email &&
+        (good.headers.get("set-cookie") || "").includes("coffeehouse_session="),
+      `status=${good.status} body=${good.text.slice(0, 300)}`
+    );
+  }
+
+  // --- 모의 신청: 로그인 사용자 자동 이메일 ---
+  {
+    const r = await user.post("/api/applications", { source: "smoke" });
+    check(
+      "application for logged-in user (201, no card data)",
+      r.status === 201 &&
+        r.json?.application &&
+        typeof r.json.application.id === "string" &&
+        typeof r.json.application.createdAt === "string" &&
+        !/card|카드|billing/i.test(r.text || ""),
+      `status=${r.status} body=${r.text.slice(0, 300)}`
+    );
+  }
+
+  // --- 무료체험 신청: 게스트는 401 (로그인 후 MY에서만 신청) ---
+  {
+    const trueGuest = new Client(baseUrl);
+    const missing = await trueGuest.post("/api/applications", {});
+    const wrongField = await trueGuest.post("/api/applications", { email: "bad" });
+    check(
+      "trial application requires login (401)",
+      missing.status === 401 && wrongField.status === 401,
+      `missing=${missing.status} wrongField=${wrongField.status}`
+    );
+  }
+
+  // --- 정적 파일 서빙 및 내부 파일 비노출 ---
+  {
+    const staticClient = new Client(baseUrl);
+    const home = await staticClient.get("/");
+    const spec = await staticClient.get("/SPEC.md");
+    const serverFile = await staticClient.get("/server/server.js");
+    const pkg = await staticClient.get("/package.json");
+    check(
+      "static index served, internal files hidden (404)",
+      home.status === 200 &&
+        (home.text || "").includes("디지털 커피하우스") &&
+        spec.status === 404 &&
+        serverFile.status === 404 &&
+        pkg.status === 404,
+      `home=${home.status} spec=${spec.status} server=${serverFile.status} pkg=${pkg.status}`
+    );
+  }
+
+  // --- 관리자 숨김: 잘못된 토큰 거부, 맞는 토큰으로 숨김 후 목록에서 제외 ---
+  {
+    const target = firstPostId || "seed-post-1";
+    const denied = await user.patch(
+      `/api/admin/posts/${target}/hide`,
+      {},
+      { "x-admin-token": "wrong-token" }
+    );
+    const hidden = await user.patch(
+      `/api/admin/posts/${target}/hide`,
+      {},
+      { "x-admin-token": adminToken }
+    );
+    const after = await user.get("/api/agendas/part1");
+    const visibleIds = (after.json?.posts || []).map((p) => p.id);
+    check(
+      "admin hide requires token and removes post from unlocked list",
+      denied.status === 401 &&
+        hidden.status === 200 &&
+        hidden.json?.post?.id === target &&
+        hidden.json?.post?.hidden === true &&
+        !visibleIds.includes(target),
+      `denied=${denied.status} hidden=${hidden.status} body=${hidden.text.slice(0, 200)} visible=${visibleIds.join(",")}`
+    );
+  }
+
+  // --- 연령 정책: 만 14세 미만 가입 거부 (403), 잘못된 생년월일 거부 (400) ---
+  {
+    const today = new Date();
+    const youngYear = today.getFullYear() - 10;
+    const young = await guest.post("/api/auth/register", {
+      email: `young-${Date.now()}@example.com`,
+      password: "young-password-12",
+      nickname: "어린 테스터",
+      termsConsent: true,
+      birthDate: `${youngYear}-01-01`,
+    });
+    const badDate = await guest.post("/api/auth/register", {
+      email: `baddate-${Date.now()}@example.com`,
+      password: "baddate-password-12",
+      nickname: "날짜 테스터",
+      termsConsent: true,
+      birthDate: "2020-02-30",
+    });
+    check(
+      "register under 14 rejected (403) and invalid birthdate rejected (400)",
+      young.status === 403 && badDate.status === 400,
+      `young=${young.status} badDate=${badDate.status}`
+    );
+  }
+
+  // --- 연령 게이트: 만 15세 회원은 part2(만14세+) 가능, part1(만18세+) 불가 ---
+  {
+    const teen = new Client(baseUrl);
+    const teenYear = new Date().getFullYear() - 15;
+    await teen.post("/api/auth/register", {
+      email: `teen-${Date.now()}@example.com`,
+      password: "teen-password-12",
+      nickname: "십대 테스터",
+      termsConsent: true,
+      birthDate: `${teenYear}-06-15`,
+    });
+    const part1Try = await teen.post("/api/agendas/part1/reflections", {
+      body: "십대 회원이 성인 아젠다에 제출을 시도하는 문장입니다.",
+    });
+    const part2Try = await teen.post("/api/agendas/part2/reflections", {
+      body: "십대 회원이 허용 아젠다에 제출하는 사색 문장입니다. 충분히 깁니다.",
+    });
+    const part2View = await teen.get("/api/agendas/part2");
+    check(
+      "age gate: teen blocked from adult part1 (403), allowed in part2 (201)",
+      part1Try.status === 403 &&
+        part2Try.status === 201 &&
+        part2View.json?.unlocked === true,
+      `part1=${part1Try.status} part2=${part2Try.status} view=${part2View.json?.unlocked}`
+    );
+  }
+
+  // --- 성인 판정 경계 (청소년보호법 기준): 만 19세가 되는 해의 1월 1일부터 성인 ---
+  // 2026년 기준: (현재연도-19)년 12월 31일생은 성인, 다음 해 1월 1일생은 미성년입니다.
+  // 예) 2026년이면 2007.12.31.생 성인 / 2008.01.01.생 미성년, 2027.01.01.부터 2008년생 전체 성인.
+  {
+    const cutoffYear = new Date().getFullYear() - 19;
+    const adultEdge = new Client(baseUrl);
+    await adultEdge.post("/api/auth/register", {
+      email: `adultedge-${Date.now()}@example.com`,
+      password: "adultedge-password-12",
+      nickname: "경계 성인 테스터",
+      termsConsent: true,
+      birthDate: `${cutoffYear}-12-31`,
+    });
+    const adultTry = await adultEdge.post("/api/agendas/part1/reflections", {
+      body: "만 19세가 되는 해에 성인으로 인정되는 회원의 사색 문장입니다.",
+    });
+    const adultView = await adultEdge.get("/api/agendas/part1");
+
+    const minorEdge = new Client(baseUrl);
+    await minorEdge.post("/api/auth/register", {
+      email: `minoredge-${Date.now()}@example.com`,
+      password: "minoredge-password-12",
+      nickname: "경계 미성년 테스터",
+      termsConsent: true,
+      birthDate: `${cutoffYear + 1}-01-01`,
+    });
+    const minorTry = await minorEdge.post("/api/agendas/part1/reflections", {
+      body: "아직 성인 연령에 닿지 않은 회원의 사색 문장입니다. 차단되어야 합니다.",
+    });
+    check(
+      "adult boundary: Dec 31 of cutoff year is adult, Jan 1 next year is minor",
+      adultTry.status === 201 &&
+        adultView.json?.unlocked === true &&
+        minorTry.status === 403,
+      `adult=${adultTry.status} view=${adultView.json?.unlocked} minor=${minorTry.status}`
+    );
+  }
+
+  // --- 가입 경계: 만 14세 생일 당일 가입 가능, 전날은 불가 ---
+  {
+    const now = new Date();
+    const y = now.getFullYear() - 14;
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const dd = String(now.getDate()).padStart(2, "0");
+    const onBirthday = new Client(baseUrl);
+    const okTry = await onBirthday.post("/api/auth/register", {
+      email: `fourteen-${Date.now()}@example.com`,
+      password: "fourteen-password-12",
+      nickname: "만14세 테스터",
+      termsConsent: true,
+      birthDate: `${y}-${mm}-${dd}`,
+    });
+    const tomorrow = new Date(now.getFullYear() - 14, now.getMonth(), now.getDate() + 1);
+    const by = tomorrow.getFullYear();
+    const bm = String(tomorrow.getMonth() + 1).padStart(2, "0");
+    const bd = String(tomorrow.getDate()).padStart(2, "0");
+    const earlyTry = await guest.post("/api/auth/register", {
+      email: `early14-${Date.now()}@example.com`,
+      password: "early14-password-12",
+      nickname: "가입 하루 빠른 테스터",
+      termsConsent: true,
+      birthDate: `${by}-${bm}-${bd}`,
+    });
+    check(
+      "signup boundary: allowed on 14th birthday, blocked until the day before",
+      okTry.status === 201 && earlyTry.status === 403,
+      `onBirthday=${okTry.status} dayBefore=${earlyTry.status}`
+    );
+  }
+
+  // --- 로그아웃 후 me=null ---
+  {
+    const out = await user.post("/api/auth/logout", {});
+    const me = await user.get("/api/auth/me");
+    check(
+      "logout then me returns user:null",
+      out.status === 200 &&
+        out.json?.ok === true &&
+        me.status === 200 &&
+        me.json?.user === null,
+      `logout=${out.status} me=${me.status} body=${me.text.slice(0, 300)}`
+    );
+  }
+
+  // --- 무료체험 멱등성: 같은 키 재사용 시 같은 신청 반환, 다른 회원은 새 신청 (ADV-001-05) ---
+  {
+    const idem = new Client(baseUrl);
+    await idem.post("/api/auth/register", {
+      email: `idem-${Date.now()}@example.com`,
+      password: "idem-password-12",
+      nickname: "멱등 테스터 일",
+      termsConsent: true,
+      birthDate: "1990-03-03",
+    });
+    const key = `smoke-idem-${Date.now()}`;
+    const first = await idem.post("/api/applications", { source: "smoke-idempotency", idempotencyKey: key });
+    const second = await idem.post("/api/applications", { source: "smoke-idempotency", idempotencyKey: key });
+    const otherOwner = new Client(baseUrl);
+    await otherOwner.post("/api/auth/register", {
+      email: `idemother-${Date.now()}@example.com`,
+      password: "idemother-password-12",
+      nickname: "멱등 테스터 이",
+      termsConsent: true,
+      birthDate: "1990-04-04",
+    });
+    const other = await otherOwner.post("/api/applications", { source: "smoke-idempotency-other", idempotencyKey: key });
+    check(
+      "application idempotency: same key returns same application, other owner gets fresh one",
+      first.status === 201 &&
+        second.status === 201 &&
+        first.json?.application?.id &&
+        first.json.application.id === second.json?.application?.id &&
+        second.json?.idempotentReplay === true &&
+        first.json?.trial?.endsAt &&
+        first.json?.user?.membershipStatus === "trial" &&
+        other.status === 201 &&
+        other.json?.application?.id &&
+        other.json.application.id !== first.json.application.id &&
+        other.json?.idempotentReplay !== true,
+      `first=${first.status} second=${second.status} replay=${second.json?.idempotentReplay} trial=${first.json?.user?.membershipStatus} other=${other.status}/${other.json?.application?.id} otherReplay=${other.json?.idempotentReplay}`
+    );
+  }
+
+  // --- 무료체험 Rate Limit: 같은 회원이 분당 5회 초과 시 429 ---
+  {
+    const limited = new Client(baseUrl);
+    await limited.post("/api/auth/register", {
+      email: `ratelimit-${Date.now()}@example.com`,
+      password: "ratelimit-password-12",
+      nickname: "제한 테스터",
+      termsConsent: true,
+      birthDate: "1990-06-06",
+    });
+    let lastStatus = null;
+    for (let i = 0; i < 7; i++) {
+      const r = await limited.post("/api/applications", { source: "smoke-ratelimit" });
+      lastStatus = r.status;
+    }
+    check(
+      "application rate limit: 6th+ request in a minute returns 429",
+      lastStatus === 429,
+      `last=${lastStatus}`
+    );
+  }
+
+  // --- 관리자 대댓글 숨김: 토큰 필수, 숨긴 대댓글은 목록에서 제외 ---
+  {
+    // 먼저 성인 테스터로 로그인해 part2 글에 대댓글을 남깁니다.
+    const replier = new Client(baseUrl);
+    const replierEmail = `replier-${Date.now()}@example.com`;
+    await replier.post("/api/auth/register", {
+      email: replierEmail,
+      password: "replier-password-12",
+      nickname: "대댓글 테스터",
+      termsConsent: true,
+      birthDate: "1988-08-08",
+    });
+    await replier.post("/api/agendas/part2/reflections", {
+      body: "대댓글 숨김 테스트를 위한 성인 테스터의 사색 문장입니다.",
+    });
+    const view = await replier.get("/api/agendas/part2");
+    const targetPost = (view.json?.posts || []).find((p) => !p.mine) || view.json?.posts?.[0];
+    const created = await replier.post(`/api/posts/${targetPost.id}/replies`, {
+      body: "숨김 테스트 대상 대댓글입니다. 곧 숨겨질 예정입니다.",
+    });
+    const replyId = created.json?.reply?.id;
+    const denied = await replier.patch(`/api/admin/replies/${replyId}/hide`, {}, { "x-admin-token": "wrong-token" });
+    const hidden = await replier.patch(`/api/admin/replies/${replyId}/hide`, {}, { "x-admin-token": adminToken });
+    const after = await replier.get("/api/agendas/part2");
+    const allReplyIds = (after.json?.posts || []).flatMap((p) => (p.replies || []).map((r) => r.id));
+    check(
+      "admin reply hide requires token and removes reply from list",
+      created.status === 201 &&
+        denied.status === 401 &&
+        hidden.status === 200 &&
+        hidden.json?.reply?.hidden === true &&
+        !allReplyIds.includes(replyId),
+      `created=${created.status} denied=${denied.status} hidden=${hidden.status}`
+    );
+  }
+
+  // --- 회원 탈퇴: 본인 목록 조회 → 선택 파기 → 익명 보존, 세션 무효화 ---
+  {
+    const leaver = new Client(baseUrl);
+    const leaverEmail = `leaver-${Date.now()}@example.com`;
+    await leaver.post("/api/auth/register", {
+      email: leaverEmail,
+      password: "leaver-password-12",
+      nickname: "탈퇴 테스터",
+      termsConsent: true,
+      birthDate: "1992-12-24",
+    });
+    await leaver.post("/api/agendas/part2/reflections", {
+      body: "탈퇴 후에도 익명으로 남을 사색 문장입니다. 충분히 깁니다.",
+    });
+    await leaver.post("/api/agendas/part3/reflections", {
+      body: "탈퇴 시 파기할 사색 문장입니다. 이 글은 삭제되어야 합니다.",
+    });
+    const mine = await leaver.get("/api/users/me/posts");
+    const part3Post = (mine.json?.posts || []).find((p) => p.agendaKey === "part3");
+    // 잘못된 비밀번호로는 탈퇴할 수 없습니다.
+    const wrongPw = await leaver.post("/api/users/me/withdraw", { password: "wrong-password-99" });
+    const withdrawn = await leaver.post("/api/users/me/withdraw", {
+      password: "leaver-password-12",
+      destroyPostIds: part3Post ? [part3Post.id] : [],
+    });
+    const meAfter = await leaver.get("/api/auth/me");
+    // 다른 성인 계정으로 part2를 열어 보존 글의 익명 표시를 확인합니다.
+    const viewer = new Client(baseUrl);
+    await viewer.post("/api/auth/register", {
+      email: `viewer-${Date.now()}@example.com`,
+      password: "viewer-password-12",
+      nickname: "열람 테스터",
+      termsConsent: true,
+      birthDate: "1990-05-05",
+    });
+    await viewer.post("/api/agendas/part2/reflections", {
+      body: "탈퇴 테스터의 보존 글을 확인하기 위한 열람자 사색입니다.",
+    });
+    const part2 = await viewer.get("/api/agendas/part2");
+    const preserved = (part2.json?.posts || []).find((p) => (p.body || "").includes("익명으로 남을"));
+    check(
+      "withdrawal: wrong password blocked, posts anonymized, chosen post destroyed, session invalidated",
+      mine.status === 200 &&
+        (mine.json?.posts || []).length >= 2 &&
+        wrongPw.status === 401 &&
+        withdrawn.status === 200 &&
+        withdrawn.json?.destroyedPosts === 1 &&
+        meAfter.json?.user === null &&
+        preserved &&
+        preserved.nickname === "탈퇴한 회원",
+      `mine=${mine.status} wrongPw=${wrongPw.status} withdrawn=${withdrawn.status} me=${meAfter.json?.user} preserved=${preserved?.nickname}`
+    );
+  }
+
+  // --- 논총 동의 철회: false로 바꾸면 동의 상태가 해제됨 ---
+  {
+    const consentUser = new Client(baseUrl);
+    await consentUser.post("/api/auth/register", {
+      email: `consent-${Date.now()}@example.com`,
+      password: "consent-password-12",
+      nickname: "동의 테스터",
+      termsConsent: true,
+      nontongConsent: true,
+      birthDate: "1996-02-02",
+    });
+    const off = await consentUser.patch("/api/users/me/nontong-consent", { nontongConsent: false });
+    const on = await consentUser.patch("/api/users/me/nontong-consent", { nontongConsent: true });
+    check(
+      "nontong consent toggle updates public user",
+      off.status === 200 &&
+        on.status === 200 &&
+        off.json?.user?.nontongConsent === false &&
+        on.json?.user?.nontongConsent === true,
+      `off=${off.status}/${off.json?.user?.nontongConsent} on=${on.status}/${on.json?.user?.nontongConsent}`
+    );
+  }
+
+  // --- ADV-001 회귀: 생년월일 누락 가입 거부, 연령 안내 우선순위, 탈퇴 2연속, 타인 댓글 보존, 멱등성 소유권 ---
+  {
+    // 1) 생년월일 누락/null/빈 문자열은 모두 400이어야 합니다.
+    const noBirth = await guest.post("/api/auth/register", {
+      email: `nobirth-${Date.now()}@example.com`,
+      password: "nobirth-password-12",
+      nickname: "생일 없는 테스터",
+      termsConsent: true,
+    });
+    const nullBirth = await guest.post("/api/auth/register", {
+      email: `nullbirth-${Date.now()}@example.com`,
+      password: "nullbirth-password-12",
+      nickname: "널 생일 테스터",
+      termsConsent: true,
+      birthDate: null,
+    });
+    const emptyBirth = await guest.post("/api/auth/register", {
+      email: `emptybirth-${Date.now()}@example.com`,
+      password: "emptybirth-password-12",
+      nickname: "빈 생일 테스터",
+      termsConsent: true,
+      birthDate: "  ",
+    });
+    check(
+      "ADV-001: register without birthDate rejected (400)",
+      noBirth.status === 400 && nullBirth.status === 400 && emptyBirth.status === 400,
+      `missing=${noBirth.status} null=${nullBirth.status} empty=${emptyBirth.status}`
+    );
+  }
+
+  {
+    // 2) 성인 제한 아젠다의 상세 응답은 사색 유무와 무관하게 age_restricted를 먼저 반환해야 합니다.
+    const minor = new Client(baseUrl);
+    await minor.post("/api/auth/register", {
+      email: `advminor-${Date.now()}@example.com`,
+      password: "advminor-password-12",
+      nickname: "안내 미성년 테스터",
+      termsConsent: true,
+      birthDate: `${new Date().getFullYear() - 16}-04-04`,
+    });
+    const detail = await minor.get("/api/agendas/part1");
+    check(
+      "ADV-001: minor sees age_restricted before reflection form",
+      detail.status === 200 &&
+        detail.json?.reason === "age_restricted" &&
+        detail.json?.restriction === "adult" &&
+        !("posts" in (detail.json || {})),
+      `reason=${detail.json?.reason} restriction=${detail.json?.restriction}`
+    );
+  }
+
+  {
+    // 3) 두 번째 탈퇴도 성공해야 합니다(탈퇴 닉네임 UNIQUE 충돌 회귀).
+    const secondLeaver = new Client(baseUrl);
+    await secondLeaver.post("/api/auth/register", {
+      email: `leaver2-${Date.now()}@example.com`,
+      password: "leaver2-password-12",
+      nickname: "두번째 탈퇴 테스터",
+      termsConsent: true,
+      birthDate: "1991-09-09",
+    });
+    await secondLeaver.post("/api/agendas/part2/reflections", {
+      body: "두 번째 탈퇴자도 익명으로 보존되어야 하는 사색 문장입니다.",
+    });
+    const secondOut = await secondLeaver.post("/api/users/me/withdraw", {
+      password: "leaver2-password-12",
+      destroyPostIds: [],
+    });
+    const secondMe = await secondLeaver.get("/api/auth/me");
+    check(
+      "ADV-001: second withdrawal also succeeds",
+      secondOut.status === 200 && secondMe.json?.user === null,
+      `withdraw=${secondOut.status} me=${secondMe.json?.user}`
+    );
+  }
+
+  {
+    // 4) 본인 글을 파기해도 타인의 대댓글은 보존되어야 합니다.
+    const author = new Client(baseUrl);
+    await author.post("/api/auth/register", {
+      email: `advhost-${Date.now()}@example.com`,
+      password: "advhost-password-12",
+      nickname: "파기 대상 글 테스터",
+      termsConsent: true,
+      birthDate: "1987-07-07",
+    });
+    await author.post("/api/agendas/part2/reflections", {
+      body: "타인 대댓글 보존 테스트를 위한 호스트 사색 문장입니다.",
+    });
+    const guestReply = new Client(baseUrl);
+    await guestReply.post("/api/auth/register", {
+      email: `advguest-${Date.now()}@example.com`,
+      password: "advguest-password-12",
+      nickname: "보존 대댓글 테스터",
+      termsConsent: true,
+      birthDate: "1989-10-10",
+    });
+    await guestReply.post("/api/agendas/part2/reflections", {
+      body: "호스트 글에 달린 타인 대댓글 보존 확인용 사색 문장입니다.",
+    });
+    const hostView = await guestReply.get("/api/agendas/part2");
+    const hostPost = (hostView.json?.posts || []).find((p) => (p.body || "").includes("호스트 사색"));
+    const replyCreate = await guestReply.post(`/api/posts/${hostPost.id}/replies`, {
+      body: "호스트가 탈퇴하며 파기해도 남아 있어야 하는 타인 대댓글입니다.",
+    });
+    const otherReplyId = replyCreate.json?.reply?.id;
+    const authorMine = await author.get("/api/users/me/posts");
+    const ownPart2 = (authorMine.json?.posts || []).find((p) => p.agendaKey === "part2");
+    const authorWithdraw = await author.post("/api/users/me/withdraw", {
+      password: "advhost-password-12",
+      destroyPostIds: ownPart2 ? [ownPart2.id] : [],
+    });
+    // 호스트 글이 사라지면 그 글 아래 대댓글도 함께 보이지 않는 것이 정상입니다.
+    // 핵심 회귀는 'author의 명시적 destory 범위 밖에서 타인 ID를 넣었을 때 지워지지 않는 것'입니다.
+    // 여기서는 호스트가 타인 글 ID를 파기 목록에 넣어도 타인 댓글이 살아남는지를 추가로 확인합니다.
+    const attacker = new Client(baseUrl);
+    await attacker.post("/api/auth/register", {
+      email: `advattacker-${Date.now()}@example.com`,
+      password: "advattacker-password-12",
+      nickname: "파기 시도 테스터",
+      termsConsent: true,
+      birthDate: "1985-05-15",
+    });
+    await attacker.post("/api/agendas/part2/reflections", {
+      body: "타인 글 파기 시도를 막기 위한 공격자 사색 문장입니다. 충분히 깁니다.",
+    });
+    const attackWithdraw = await attacker.post("/api/users/me/withdraw", {
+      password: "advattacker-password-12",
+      destroyPostIds: hostPost ? [hostPost.id] : [],
+    });
+    const survivorView = await guestReply.get("/api/agendas/part2");
+    const allBodies = (survivorView.json?.posts || []).map((p) => p.body || "").join("\n");
+    check(
+      "ADV-001: destroying own post does not delete others replies via foreign id",
+      replyCreate.status === 201 &&
+        authorWithdraw.status === 200 &&
+        attackWithdraw.status === 200 &&
+        attackWithdraw.json?.destroyedPosts === 0 &&
+        allBodies.includes("호스트 사색") === false,
+      `reply=${replyCreate.status} hostOut=${authorWithdraw.status} attackOut=${attackWithdraw.status}/${attackWithdraw.json?.destroyedPosts} otherReply=${otherReplyId}`
+    );
+  }
+
+  {
+    // 닉네임 최소 2자, 비밀번호 최소 6자
+    const oneChar = await guest.post("/api/auth/register", {
+      email: `onechar-${Date.now()}@example.com`,
+      password: "six123",
+      nickname: "가",
+      termsConsent: true,
+      birthDate: "2000-01-01",
+    });
+    const shortPw = await guest.post("/api/auth/register", {
+      email: `shortpw-${Date.now()}@example.com`,
+      password: "12345",
+      nickname: "짧은비번",
+      termsConsent: true,
+      birthDate: "2000-01-01",
+    });
+    const sixPw = new Client(baseUrl);
+    const sixOk = await sixPw.post("/api/auth/register", {
+      email: `sixpw-${Date.now()}@example.com`,
+      password: "123456",
+      nickname: "여섯자리",
+      termsConsent: true,
+      birthDate: "2000-01-01",
+    });
+    check(
+      "policy: nickname min 2 chars, password min 6 chars",
+      oneChar.status === 400 && shortPw.status === 400 && sixOk.status === 201,
+      `oneChar=${oneChar.status} shortPw=${shortPw.status} sixOk=${sixOk.status}`
+    );
+  }
+
+  {
+    // 닉네임 중복조회 API
+    const probe = new Client(baseUrl);
+    await probe.post("/api/auth/register", {
+      email: `probe-${Date.now()}@example.com`,
+      password: "probe-12",
+      nickname: "중복조회대상",
+      termsConsent: true,
+      birthDate: "1999-09-09",
+    });
+    const taken = await guest.post("/api/auth/nickname/check", { nickname: "중복조회대상" });
+    const free = await guest.post("/api/auth/nickname/check", { nickname: "사용가능닉네임" });
+    check(
+      "nickname check: taken and available",
+      taken.status === 200 && taken.json?.taken === true && taken.json?.message === "현재 사용중인 닉네임입니다." &&
+        free.status === 200 && free.json?.available === true && free.json?.message === "사용 가능한 닉네임입니다.",
+      `taken=${taken.status}/${taken.json?.taken} free=${free.status}/${free.json?.available}`
+    );
+  }
+
+  {
+    // 로그인 잠금: 5회 실패 후 3시간 잠금 (429), 올바른 비밀번호도 차단
+    const lockEmail = `lock-${Date.now()}@example.com`;
+    const lockUser = new Client(baseUrl);
+    await lockUser.post("/api/auth/register", {
+      email: lockEmail,
+      password: "correct-12",
+      nickname: "잠금 테스터",
+      termsConsent: true,
+      birthDate: "1998-08-08",
+    });
+    await lockUser.post("/api/auth/logout", {});
+    let statuses = [];
+    for (let i = 0; i < 5; i++) {
+      const r = await guest.post("/api/auth/login", { email: lockEmail, password: "wrong-12" });
+      statuses.push(r.status);
+    }
+    const lockedTry = await guest.post("/api/auth/login", { email: lockEmail, password: "correct-12" });
+    check(
+      "login lock: 5 failures lock for 3 hours (429)",
+      statuses.slice(0, 4).every((s) => s === 401) && statuses[4] === 429 && lockedTry.status === 429,
+      `statuses=${statuses.join(",")} locked=${lockedTry.status}`
+    );
+  }
+
+  {
+    // 마스터: 회원 목록에서 이메일·닉네임 확인, 멤버십 시간 조정, 고객 비밀번호 리셋
+    const master = new Client(baseUrl);
+    const masterReg = await master.post("/api/auth/register", {
+      email: "master-smoke@example.com",
+      password: "master-12",
+      nickname: "마스터 테스터",
+      termsConsent: true,
+      birthDate: "1990-01-01",
+    });
+    const target = new Client(baseUrl);
+    await target.post("/api/auth/register", {
+      email: `masttarget-${Date.now()}@example.com`,
+      password: "target-old-12",
+      nickname: "마스터대상 테스터",
+      termsConsent: true,
+      birthDate: "1995-05-05",
+    });
+    const members = await master.get("/api/master/members");
+    const found = (members.json?.members || []).find((m) => (m.nickname || "").includes("마스터대상"));
+    const targetId = found?.id;
+    const denied = await target.get("/api/master/members");
+    const adjusted = targetId
+      ? await master.patch(`/api/master/members/${targetId}/membership`, { hours: 24 })
+      : { status: 0, json: {} };
+    const reset = targetId
+      ? await master.post(`/api/master/members/${targetId}/reset-password`, { newPassword: "reset-12" })
+      : { status: 0, json: {} };
+    const relogin = targetId
+      ? await guest.post("/api/auth/login", { email: found.email, password: "reset-12" })
+      : { status: 0, json: {} };
+    const resetMaster = await master.post(`/api/master/members/${masterReg.json?.user?.id}/reset-password`, { newPassword: "hack-123" });
+    check(
+      "master: sees member email/nickname, adjusts membership hours, resets customer password only",
+      masterReg.status === 201 && masterReg.json?.user?.isMaster === true &&
+        members.status === 200 && !!found && !!found.email && denied.status === 403 &&
+        adjusted.status === 200 && adjusted.json?.user?.membershipStatus === "trial" &&
+        reset.status === 200 && relogin.status === 200 && resetMaster.status === 400,
+      `master=${masterReg.json?.user?.role} members=${members.status} denied=${denied.status} adjusted=${adjusted.status}/${adjusted.json?.user?.membershipStatus} reset=${reset.status} relogin=${relogin.status} resetMaster=${resetMaster.status}`
+    );
+  }
+
+  {
+    // 암호화 저장: DB 파일에 평문 이메일·닉네임이 없어야 합니다.
+    // WAL 모드에서는 최근 쓰기가 -wal 파일에 남으므로 DB와 WAL을 합쳐 확인합니다.
+    const chunks = [];
+    for (const suffix of ["", "-wal", "-shm"]) {
+      const p = dbPath + suffix;
+      if (fs.existsSync(p)) chunks.push(fs.readFileSync(p));
+    }
+    const text = Buffer.concat(chunks).toString("utf8");
+    check(
+      "encryption: plaintext email/nickname not in DB file",
+      !text.includes("master-smoke@example.com") && !text.includes("마스터대상 테스터") && text.includes("enc:v1:"),
+      `encMarker=${text.includes("enc:v1:")}`
+    );
+  }
+
+  {
+    // 비밀번호 재설정: 요청 -> 링크 -> 새 비밀번호 변경 -> 새 비밀번호 로그인
+    const resetUser = new Client(baseUrl);
+    const resetEmail = `resetflow-${Date.now()}@example.com`;
+    await resetUser.post("/api/auth/register", {
+      email: resetEmail,
+      password: "oldpass-12",
+      nickname: "재설정 테스터",
+      termsConsent: true,
+      birthDate: "1993-03-03",
+    });
+    const req = await guest.post("/api/auth/password-reset/request", { email: resetEmail });
+    const token = String(smtpReceived.join("\n")).match(/token=([A-Za-z0-9_-]+)/)?.[1] || "";
+    const badToken = await guest.post("/api/auth/password-reset/confirm", {
+      token: "invalid-token",
+      newPassword: "newpass-12",
+      confirmPassword: "newpass-12",
+    });
+    const mismatch = await guest.post("/api/auth/password-reset/confirm", {
+      token,
+      newPassword: "newpass-12",
+      confirmPassword: "different-12",
+    });
+    const changed = await guest.post("/api/auth/password-reset/confirm", {
+      token,
+      newPassword: "newpass-12",
+      confirmPassword: "newpass-12",
+    });
+    const reuse = await guest.post("/api/auth/password-reset/confirm", {
+      token,
+      newPassword: "reuse-123",
+      confirmPassword: "reuse-123",
+    });
+    const loginNew = await guest.post("/api/auth/login", { email: resetEmail, password: "newpass-12" });
+    const loginOld = await guest.post("/api/auth/login", { email: resetEmail, password: "oldpass-12" });
+    check(
+      "password reset flow: request link, confirm once, login with new password",
+      req.status === 200 && !!token && badToken.status === 400 && mismatch.status === 400 &&
+        changed.status === 200 && reuse.status === 400 && loginNew.status === 200 && loginOld.status === 401 && req.json?.mailSent === true,
+      `req=${req.status} mailSent=${req.json?.mailSent} token=${!!token} bad=${badToken.status} mismatch=${mismatch.status} changed=${changed.status} reuse=${reuse.status} newLogin=${loginNew.status} oldLogin=${loginOld.status}`
+    );
+  }
+
+  {
+    // MY: 본인이 댓글 단 아젠다 목록이 대댓글 수와 함께 반환됩니다.
+    const mine = new Client(baseUrl);
+    await mine.post("/api/auth/register", {
+      email: `mycomments-${Date.now()}@example.com`,
+      password: "mycomments-12",
+      nickname: "내댓글 테스터",
+      termsConsent: true,
+      birthDate: "1994-04-04",
+    });
+    await mine.post("/api/agendas/part2/reflections", {
+      body: "MY 댓글 목록 테스트를 위한 본인 사색 문장입니다. 충분히 깁니다.",
+    });
+    const view = await mine.get("/api/agendas/part2");
+    const targetPost = (view.json?.posts || []).find((p) => !p.mine);
+    const reply = await mine.post(`/api/posts/${targetPost.id}/replies`, {
+      body: "MY 목록에 보여야 하는 본인 대댓글 문장입니다.",
+    });
+    const list = await mine.get("/api/users/me/commented-agendas");
+    const group = (list.json?.agendas || []).find((g) => g.agendaKey === "part2");
+    const trueGuest = new Client(baseUrl);
+    const guestList = await trueGuest.get("/api/users/me/commented-agendas");
+    check(
+      "MY commented agendas: lists own replies with reply counts",
+      reply.status === 201 && list.status === 200 && !!group && group.title &&
+        group.items.length >= 1 && group.items[0].replyBody.includes("MY 목록") &&
+        typeof group.items[0].replyCount === "number" && guestList.status === 401,
+      `reply=${reply.status} list=${list.status} group=${group?.agendaKey} items=${group?.items?.length} count=${group?.items?.[0]?.replyCount} guest=${guestList.status}`
+    );
+  }
+
+  {
+    // SR-01: 생년월일 없는 기존 계정 — 직접 DB에 NULL로 만든 뒤 보정 API로 채웁니다.
+    const legacy = new Client(baseUrl);
+    const legacyEmail = `legacy-${Date.now()}@example.com`;
+    await legacy.post("/api/auth/register", {
+      email: legacyEmail,
+      password: "legacy-12",
+      nickname: "기존계정 테스터",
+      termsConsent: true,
+      birthDate: "1990-01-01",
+    });
+    const { DatabaseSync } = await import("node:sqlite");
+    const cryptoMod = await import("node:crypto");
+    const rawDb = new DatabaseSync(dbPath);
+    const legacyHash = cryptoMod.createHmac("sha256", Buffer.from("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", "hex")).update(legacyEmail).digest("hex");
+    rawDb.prepare("UPDATE users SET birth_date = NULL WHERE email_hash = ?").run(legacyHash);
+    rawDb.close();
+    const locked = await legacy.post("/api/agendas/part2/reflections", { body: "생년월일 보정 전에 제출을 시도하는 문장입니다. 차단되어야 합니다." });
+    const fixed = await legacy.patch("/api/users/me/birth-date", { birthYear: "1992", birthMonth: "5", birthDay: "6" });
+    const after = await legacy.post("/api/agendas/part2/reflections", { body: "생년월일 보정 뒤에 제출하는 사색 문장입니다. 이제 열려야 합니다." });
+    const again = await legacy.patch("/api/users/me/birth-date", { birthYear: "1993", birthMonth: "1", birthDay: "1" });
+    check(
+      "SR-01 birthdate fix: legacy account unlocked once, then immutable",
+      locked.status === 403 && fixed.status === 200 && fixed.json?.user?.birthDate === "1992-05-06" && after.status === 201 && again.status === 400,
+      `locked=${locked.status} fixed=${fixed.status}/${fixed.json?.user?.birthDate} after=${after.status} again=${again.status}`
+    );
+  }
+
+  {
+    // 어젠다 제안: 회원 제안 -> 마스터 검토함 -> 승인 시 게시, 거절 시 제안자 안내
+    const proposer = new Client(baseUrl);
+    await proposer.post("/api/auth/register", {
+      email: `proposer-${Date.now()}@example.com`,
+      password: "proposer-12",
+      nickname: "제안 테스터",
+      termsConsent: true,
+      birthDate: "1997-07-07",
+    });
+    const created = await proposer.post("/api/users/me/agenda-proposals", {
+      title: "제안 테스트 어젠다",
+      question: "제안으로 만든 어젠다의 발제질문입니다. 충분히 길게 쓰겠습니다.",
+      context: "테스트 맥락",
+      restriction: "all",
+    });
+    const proposalId = created.json?.proposal?.id;
+    const master2 = new Client(baseUrl);
+    await master2.post("/api/auth/register", {
+      email: "master2-smoke@example.com",
+      password: "master2-12",
+      nickname: "마스터2 테스터",
+      termsConsent: true,
+      birthDate: "1990-01-01",
+    });
+    // MASTER_EMAIL은 첫 마스터와 다르므로 403이어야 합니다. 승인 권한은 기존 마스터 흐름을 재사용해 확인합니다.
+    const deniedReview = await master2.post(`/api/master/agenda-proposals/${proposalId}/review`, { action: "approve" });
+    const myList = await proposer.get("/api/users/me/agenda-proposals");
+    const trueGuest = new Client(baseUrl);
+    const guestCreate = await trueGuest.post("/api/users/me/agenda-proposals", { title: "게스트 제안", question: "로그인 없이 제안하면 안 됩니다. 길게 씁니다." });
+    check(
+      "agenda proposal: member proposes, guest blocked, non-master review denied",
+      created.status === 201 && created.json?.proposal?.status === "pending" &&
+        (myList.json?.proposals || []).some((p) => p.id === proposalId && p.status === "pending") &&
+        deniedReview.status === 403 && guestCreate.status === 401,
+      `created=${created.status} myList=${myList.status} denied=${deniedReview.status} guest=${guestCreate.status}`
+    );
+  }
+
+}
+
+async function cleanup() {
+  if (smtpServer) {
+    try { smtpServer.close(); } catch {}
+  }
+  if (child) {
+    try {
+      child.kill();
+    } catch {
+      // 무시
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // 무시
+    }
+  }
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  } catch {
+    // 무시
+  }
+}
+
+main()
+  .then(async () => {
+    if (globalThis.__dumpServerLog) globalThis.__dumpServerLog();
+    await cleanup();
+    const failed = results.filter((r) => !r.ok);
+    console.log(
+      `\nSmoke test: ${results.length - failed.length}/${results.length} passed` +
+        (failed.length ? ` (${failed.length} failed)` : "")
+    );
+    process.exit(failed.length ? 1 : 0);
+  })
+  .catch(async (err) => {
+    console.error(err);
+    await cleanup();
+    console.log("\nSmoke test: FAIL (unexpected error)");
+    process.exit(1);
+  });

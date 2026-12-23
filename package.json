@@ -1,0 +1,13 @@
+{
+  "name": "digital-coffeehouse-mvp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "디지털 커피하우스 MVP — 정적 시안을 서버 기반 MVP로 전환 (Node.js 빌트인만 사용)",
+  "scripts": {
+    "start": "node server/server.js",
+    "test": "node server/smoke-test.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

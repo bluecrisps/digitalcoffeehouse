@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>디지털 커피하우스 | 먼저 쓰고, 그 뒤에 봅니다</title>
+<meta name="description" content="아젠다마다 내 사색을 먼저 제출하면 공론장이 열립니다. 좋아요와 조회수와 순위가 없는 유료 회원제 사색 플랫폼, 디지털 커피하우스 MVP입니다.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<header class="masthead">
+  <div class="container masthead__inner">
+    <button type="button" class="wordmark" data-show-view="landing">디지털 커피하우스</button>
+    <nav class="nav-links" aria-label="주요 메뉴">
+      <button type="button" class="nav-link" data-show-view="landing">아젠다 목록</button>
+      <button type="button" class="nav-link" data-show-view="propose">어젠다 제안하기</button>
+      <button type="button" class="nav-link" id="nav-guide-btn">이용 안내</button>
+      <span class="nav-user" id="nav-user">
+        <button type="button" class="btn btn--secondary btn--small" id="login-nav-btn">로그인</button>
+        <button type="button" class="btn btn--primary btn--small" id="signup-nav-btn">회원가입</button>
+      </span>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <!-- 랜딩 -->
+  <section class="view" id="view-landing" aria-labelledby="landing-title">
+    <div class="hero">
+      <div class="container">
+        <div class="hero__inner">
+          <div class="hero__window" aria-hidden="true">
+            <svg viewBox="0 0 120 160" focusable="false">
+              <path d="M14 154V74a46 46 0 0 1 92 0v80" fill="rgba(233,184,114,0.14)" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+              <path d="M24 154V76a36 36 0 0 1 72 0v78" fill="none" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M60 10v144" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M24 92h72" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M8 154h104" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <h1 class="hero__title" id="landing-title" tabindex="-1">남의 생각을 보기 전에,<br>내 생각을 먼저 적습니다</h1>
+          <p class="hero__lede">아젠다마다 사색을 먼저 제출한 사람에게만 공론장이 열립니다. 좋아요와 조회수와 순위는 두지 않습니다.</p>
+          <div class="hero__actions">
+            <button type="button" class="btn btn--primary" id="hero-cta" data-show-view="signup">무료로 시작하기</button>
+            <button type="button" clas
+          <p class="status-message" id="landing-status" role="status" aria-live="polite"></p>
+        </div>
+      </div>
+    </div>
+
+    <div class="container">
+      <section class="section opens" id="agenda-index" aria-labelledby="agenda-index-title">
+        <h2 class="section__title" id="agenda-index-title">지금 열려 있는 아젠다</h2>
+        
+        <div class="agenda-categories" id="agenda-categories">
+          <button type="button" class="btn btn--ghost btn--small active" data-category="daily">일상 논쟁</button>
+          <button type="button" class="btn btn--ghost btn--small" data-category="all">전체</button>
+          <button type="button" class="btn btn--ghost btn--small" data-category="politics">정치</button>
+          <button type="button" class="btn btn--ghost btn--small" data-category="society">사회</button>
+          <button type="button" class="btn btn--ghost btn--small" data-category="economy">경제</button>
+          <button type="button" class="btn btn--ghost btn--small" data-category="culture">문화</button>
+          <button type="button" class="btn btn--ghost btn--small" data-category="tech">기술</button>
+          <button type="button" class="btn btn--ghost btn--small" data-category="environment">환경</button>
+        </div>
+
+        <ol class="agenda-list" id="agenda-list">
+          <!-- JavaScript로 렌더링 -->
+        </ol>
+        <p class="field-hint" id="agenda-empty-message" hidden>이 카테고리에 열려 있는 아젠다가 아직 없습니다.</p>
+        <p class="form-error" id="landing-error" role="alert"></p>
+      </section>
+    </div>
+
+    <div class="statement-band fibre">
+      <div class="container">
+        <p class="statement-band__text">이 공간에서만큼은 아무의 영향도 받지 않고 스스로 생각을 정리할 수 있습니다.</p>
+        <p class="statement-band__text statement-band__text--sub">— 지금은 초기 회원을 모집하는 중입니다</p>
+      </div>
+    </div>
+
+    <div class="container">
+      <section class="section opens" aria-labelledby="how-title">
+        <h2 class="section__title" id="how-title">먼저 쓰고, 그 뒤에 봅니다</h2>
+        <ol class="steps">
+          <li class="step-row">
+            <span class="step-row__num" aria-hidden="true">01</span>
+            <h3 class="step-row__title">아젠다에 들어갑니다</h3>
+            <p class="step-row__text">발제질문만 보입니다. 다른 사람의 글이나 글의 개수는 나타나지 않습니다.</p>
+          </li>
+          <li class="step-row">
+            <span class="step-row__num" aria-hidden="true">02</span>
+            <h3 class="step-row__title">내 사색을 먼저 적습니다</h3>
+            <p class="step-row__text">10자 이상의 생각을 적어 제출합니다. 아젠다마다 한 번만 제출할 수 있습니다.</p>
+          </li>
+          <li class="step-row">
+            <span class="step-row__num" aria-hidden="true">03</span>
+            <h3 class="step-row__title">공론장이 열립니다</h3>
+            <p class="step-row__text">작성한 순서대로 전체 글을 읽고, 원하면 대댓글을 남길 수 있습니다. 대댓글은 선택입니다.</p>
+          </li>
+        </ol>
+      </section>
+
+      <section class="section opens" aria-labelledby="pricing-title">
+        <h2 class="section__title" id="pricing-title">월 4,900원, 첫 주는 무료입니다</h2>
+        <div class="well">
+          <p class="statement-band__text">먼저 쓰고, 그 뒤에 봅니다 — 좋아요·조회수·순위가 없는 사색 공론장입니다.</p>
+        </div>
+        <p class="section__action">
+          <button type="button" class="btn btn--primary" data-show-view="signup">무료로 시작하기</button>
+          <button type="button" class="btn btn--secondary" id="landing-guide-btn">이용 안내 보기</button>
+        </p>
+      </section>
+    </div>
+  </section>
+
+  <!-- 이용 안내 뷰 (신설) -->
+  <section class="view" id="view-guide" aria-labelledby="guide-title" hidden>
+    <div class="container container--narrow">
+      <p class="back-link">
+        <button type="button" class="btn btn--ghost btn--small" data-show-view="landing">첫 화면으로 돌아가기</button>
+      </p>
+      <h2 class="section__title opens" id="guide-title" tabindex="-1">이용 안내</h2>
+      <div class="well">
+        <h3 class="well__title">요금 안내</h3>
+        <table class="ledger">
+          <tbody>
+            <tr><th scope="row">구독료</th><td class="ledger__figure">월 4,900원</td></tr>
+            <tr><th scope="row">무료체험</th><td>가입 시점부터 1주일 (168시간)</td></tr>
+            <tr><th scope="row">카드정보</th><td>수집하지 않습니다</td></tr>
+            <tr><th scope="row">실제 결제</th><td>실시간 결제가 아닙니다. 신청 접수만 기록합니다.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="well">
+        <h3 class="well__title">이용 방법 3단계</h3>
+        <ol class="steps">
+          <li class="step-row">
+            <span class="step-row__num" aria-hidden="true">01</span>
+            <h3 class="step-row__title">아젠다에 들어갑니다</h3>
+            <p class="step-row__text">발제질문만 보입니다. 다른 사람의 글이나 글의 개수는 나타나지 않습니다.</p>
+          </li>
+          <li class="step-row">
+            <span class="step-row__num" aria-hidden="true">02</span>
+            <h3 class="step-row__title">내 사색을 먼저 적습니다</h3>
+            <p class="step-row__text">10자 이상의 생각을 적어 제출합니다. 아젠다마다 한 번만 제출할 수 있습니다.</p>
+          </li>
+          <li class="step-row">
+            <span class="step-row__num" aria-hidden="true">03</span>
+            <h3 class="step-row__title">공론장이 열립니다</h3>
+            <p class="step-row__text">작성한 순서대로 전체 글을 읽고, 원하면 대댓글을 남길 수 있습니다. 대댓글은 선택입니다.</p>
+          </li>
+        </ol>
+      </div>
+      <div class="well">
+        <h3 class="well__title">운영 원칙</h3>
+        <p class="field-hint">좋아요, 조회수, 순위, 뱃지가 없습니다. 모든 글은 작성 순서로만 나열됩니다.</p>
+        <p class="field-hint">신고 접수 시 운영자가 확인해 필요하면 숨깁니다. 신고 수는 비공개입니다.</p>
+        <p class="field-hint">내 글의 권리는 작성자에게 있습니다. 서비스는 표시·보관 목적으로만 사용합니다.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 아젠다 상세 -->
+  <section class="view" id="view-agenda" aria-labelledby="agenda-detail-title" hidden>
+    <div class="container">
+      <p class="back-link">
+        <button type="button" class="btn btn--ghost btn--small" data-show-view="landing">아젠다 목록으로</button>
+      </p>
+      <h2 class="agenda-detail__title" id="agenda-detail-title" tabindex="-1">아젠다</h2>
+      <div id="agenda-detail"></div>
+      <noscript>
+        <p>이 화면을 보려면 자바스크립트를 켜 주세요. 공론장 열림 여부는 서버에서 확인합니다.</p>
+      </noscript>
+    </div>
+  </section>
+
+  <!-- 회원가입 (로그인 없음) -->
+  <section class="view" id="view-signup" aria-labelledby="signup-title" hidden>
+    <div class="container container--narrow">
+      <h2 class="section__title opens" id="signup-title" tabindex="-1">가입하고 첫 사색을 쓰세요</h2>
+
+      <form id="signup-form" class="form" novalidate>
+        <div class="form-field">
+          <label for="signup-nickname">닉네임</label>
+          <div class="nickname-row">
+            <input id="signup-nickname" name="nickname" type="text" autocomplete="nickname" maxlength="20" required aria-describedby="signup-nickname-hint signup-nickname-count signup-nickname-error signup-nickname-check-result">
+            <button type="button" class="btn btn--secondary btn--small" id="signup-nickname-check-btn">중복조회</button>
+          </div>
+          <div class="field-line">
+            <p class="field-hint" id="signup-nickname-hint">20자 이하, 한국어·영어만 쓸 수 있습니다.</p>
+            <p class="field-hint nickname-count" id="signup-nickname-count" aria-live="polite">0/20자</p>
+          </div>
+          <p class="form-error" id="signup-nickname-error" role="alert"></p>
+          <p class="nickname-check-result" id="signup-nickname-check-result" role="status" aria-live="polite"></p>
+        </div>
+        <div class="form-field">
+          <label for="signup-email">이메일</label>
+          <input id="signup-email" name="email" type="email" autocomplete="email" required>
+        </div>
+        <div class="form-field">
+          <label for="signup-password">비밀번호</label>
+          <input id="signup-password" name="password" type="password" autocomplete="new-password" minlength="6" required>
+          <p class="field-hint">6자 이상으로 입력해 주세요.</p>
+        </div>
+        <div class="form-field">
+          <span class="form-label" id="signup-birthdate-label">생년월일</span>
+          <div class="birthdate-row" role="group" aria-labelledby="signup-birthdate-label">
+            <label class="birthdate-part"><span>년</span><input id="signup-birth-year" name="birthYear" type="number" inputmode="numeric" min="1900" max="2100" placeholder="예: 2000" required></label>
+            <label class="birthdate-part"><span>월</span><input id="signup-birth-month" name="birthMonth" type="number" inputmode="numeric" min="1" max="12" placeholder="예: 1" required></label>
+            <label class="birthdate-part"><span>일</span><input id="signup-birth-day" name="birthDay" type="number" inputmode="numeric" min="1" max="31" placeholder="예: 1" required></label>
+          </div>
+          <p class="field-hint" id="signup-birthdate-hint">만 14세가 되는 생일부터 가입할 수 있습니다. 성인이 참여하는 아젠다는 만 19세가 되는 해의 1월 1일부터 열립니다.</p>
+        </div>
+
+        <div class="check-field">
+          <input id="signup-terms" name="terms" type="checkbox" required>
+          <label for="signup-terms">(필수) 이용약관에 동의합니다. 회원 글의 권리는 작성자에게 있으며, 서비스 운영에 필요한 표시와 보관만을 허락합니다.</label>
+        </div>
+
+        <div class="consent-well">
+          <div class="check-field check-field--flush">
+            <input id="signup-nontong" name="nontong" type="checkbox">
+            <label for="signup-nontong">(선택) 월간 논총에 제 글을 2차 활용하는 데 동의합니다.</label>
+          </div>
+          <p class="field-hint">월간 논총은 한 달간 모인 글을 선별해 만든 전자책(PDF/ePub)입니다.</p>
+          <p class="field-hint">이 동의는 약관 동의와 분리되어 있습니다. 동의하지 않아도 가입과 공론장 이용에는 지장이 없으며, 동의하지 않은 글은 논총에서 제외됩니다.</p>
+        </div>
+
+        <p class="form-error" id="signup-error" role="alert"></p>
+        <button type="submit" class="btn btn--primary form-submit">가입하기</button>
+      </form>
+
+      <p class="status-message" id="auth-status" role="status" aria-live="polite"></p>
+      <p class="field-hint">이미 계정이 있으신가요? <button type="button" class="btn btn--ghost btn--small" id="signup-to-login-btn">로그인하기</button></p>
+    </div>
+  </section>
+
+  <!-- 로그인 (가입 화면과 분리) -->
+  <section class="view" id="view-login" aria-labelledby="login-title" hidden>
+    <div class="container container--narrow">
+      <h2 class="section__title opens" id="login-title" tabindex="-1">로그인</h2>
+      <form id="login-form" class="form" novalidate>
+        <div class="form-field">
+          <label for="login-email">이메일</label>
+          <input id="login-email" name="email" type="email" autocomplete="email" required>
+        </div>
+        <div class="form-field">
+          <label for="login-password">비밀번호</label>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+        </div>
+        <p class="form-error" id="login-error" role="alert"></p>
+        <div class="login-actions">
+          <button type="submit" class="btn btn--primary login-action-btn">로그인하기</button>
+          <button type="button" class="btn btn--sage login-action-btn" id="login-to-signup-btn">회원가입</button>
+        </div>
+      </form>
+      <p class="status-message" id="login-status" role="status" aria-live="polite"></p>
+      <p class="field-hint login-reset-link-row"><button type="button" class="btn btn--ghost btn--small" id="login-to-reset-btn">비밀번호 재설정하기</button></p>
+    </div>
+  </section>
+
+  <!-- 비밀번호 재설정 요청 -->
+  <section class="view" id="view-reset-request" aria-labelledby="reset-request-title" hidden>
+    <div class="container container--narrow">
+      <h2 class="section__title opens" id="reset-request-title" tabindex="-1">비밀번호 재설정</h2>
+      <p class="field-hint">가입한 이메일을 입력하세요. 이메일로 재설정 링크를 보내드립니다. 링크는 30분 동안 유효합니다.</p>
+      <form id="reset-request-form" class="form" novalidate>
+        <div class="form-field">
+          <label for="reset-email">이메일</label>
+          <input id="reset-email" name="email" type="email" autocomplete="email" required>
+        </div>
+        <p class="form-error" id="reset-request-error" role="alert"></p>
+        <button type="submit" class="btn btn--primary form-submit">비밀번호 재설정 링크 보내기</button>
+      </form>
+      <p class="status-message" id="reset-request-status" role="status" aria-live="polite"></p>
+      <div class="well" id="reset-link-well" hidden>
+        <h3 class="well__title">재설정 링크</h3>
+        <p class="field-hint" id="reset-link-note">메일 설정이 없는 로컬 환경에서는 링크를 여기에 표시합니다. 실제 메일에서는 이 링크를 눌러 재설정을 계속하세요.</p>
+        <p><a id="reset-link-anchor" href="#">비밀번호 재설정 링크 열기</a></p>
+        <p class="field-hint" id="reset-link-expires"></p>
+      </div>
+      <p class="field-hint"><button type="button" class="btn btn--ghost btn--small" id="reset-request-to-login-btn">로그인으로 돌아가기</button></p>
+    </div>
+  </section>
+
+  <!-- 비밀번호 재설정 (토큰 링크에서 도착) -->
+  <section class="view" id="view-reset-confirm" aria-labelledby="reset-confirm-title" hidden>
+    <div class="container container--narrow">
+      <h2 class="section__title opens" id="reset-confirm-title" tabindex="-1">새 비밀번호 설정</h2>
+      <form id="reset-confirm-form" class="form" novalidate>
+        <input type="hidden" id="reset-token" name="token">
+        <div class="form-field">
+          <label for="reset-new-password">새 비밀번호</label>
+          <input id="reset-new-password" name="newPassword" type="password" autocomplete="new-password" minlength="6" required>
+          <p class="field-hint">6자 이상으로 입력해 주세요.</p>
+        </div>
+        <div class="form-field">
+          <label for="reset-confirm-password">비밀번호 확인</label>
+          <input id="reset-confirm-password" name="confirmPassword" type="password" autocomplete="new-password" minlength="6" required>
+        </div>
+        <p class="form-error" id="reset-confirm-error" role="alert"></p>
+        <button type="submit" class="btn btn--primary form-submit">비밀번호 변경하기</button>
+      </form>
+      <p class="status-message" id="reset-confirm-status" role="status" aria-live="polite"></p>
+      <p class="field-hint"><button type="button" class="btn btn--ghost btn--small" id="reset-confirm-to-login-btn">로그인으로 돌아가기</button></p>
+    </div>
+  </section>
+
+  <!-- 내가 댓글 단 아젠다 전체 -->
+  <section class="view" id="view-my-comments" aria-labelledby="my-comments-title" hidden>
+    <div class="container">
+      <p class="back-link">
+        <button type="button" class="btn btn--ghost btn--small" data-show-view="profile">MY로 돌아가기</button>
+      </p>
+      <h2 class="section__title opens" id="my-comments-title" tabindex="-1">내가 댓글 단 아젠다</h2>
+      <div id="my-comments-all"></div>
+    </div>
+  </section>
+
+  <!-- 어젠다 제안하기 -->
+  <section class="view" id="view-propose" aria-labelledby="propose-title" hidden>
+    <div class="container container--narrow">
+      <h2 class="section__title opens" id="propose-title" tabindex="-1">어젠다 제안하기</h2>
+      <p class="field-hint">로그인한 회원이 새 어젠다를 제안할 수 있습니다. 제안한 어젠다는 운영진 검토 후 어젠다 목록에 추가됩니다.</p>
+      <form id="propose-form" class="form" novalidate>
+        <div class="form-field">
+          <label for="propose-title-input">제목</label>
+          <input id="propose-title-input" name="title" type="text" maxlength="120" required placeholder="예: 4부 느린 대화의 기술">
+        </div>
+        <div class="form-field">
+          <label for="propose-question-input">발제질문</label>
+          <textarea id="propose-question-input" name="question" rows="5" maxlength="2000" required placeholder="먼저 내 생각을 적게 만드는 질문을 써 주세요."></textarea>
+        </div>
+        <div class="form-field">
+          <label for="propose-context-input">맥락·키워드 (선택)</label>
+          <input id="propose-context-input" name="context" type="text" maxlength="500" placeholder="예: 디지털 피로, 느린 대화">
+        </div>
+        <div class="check-field">
+          <input id="propose-adult-only" name="adultOnly" type="checkbox">
+          <label for="propose-adult-only">성인 전용</label>
+        </div>
+        <p class="field-hint">체크하면 성인 전용 어젠다(만 19세가 되는 해의 1월 1일부터)로 제안되고, 체크하지 않으면 전체 이용가(만 14세 이상)로 제안됩니다.</p>
+        <p class="form-error" id="propose-error" role="alert"></p>
+        <button type="submit" class="btn btn--primary form-submit">어젠다 제안하기</button>
+      </form>
+      <p class="status-message" id="propose-status" role="status" aria-live="polite"></p>
+    </div>
+  </section>
+
+  <!-- MY / 프로필 -->
+  <section class="view" id="view-profile" aria-labelledby="profile-title" hidden>
+    <div class="container container--narrow">
+      <p class="back-link">
+        <button type="button" class="btn btn--ghost btn--small" data-show-view="landing">아젠다 목록으로</button>
+      </p>
+      <h2 class="section__title opens" id="profile-title" tabindex="-1">MY</h2>
+
+      <!-- 내 정보 요약 -->
+      <div class="well" id="my-summary-well">
+        <h3 class="well__title">내 정보</h3>
+        <table class="ledger">
+          <tbody>
+            <tr><th scope="row">닉네임</th><td><span class="ledger__figure" id="my-nickname"></span> <button type="button" class="btn btn--secondary btn--small" id="my-nickname-change-btn">닉네임 변경</button></td></tr>
+            <tr id="my-nickname-edit-row" hidden><th scope="row"></th><td>
+              <form id="nickname-form" class="form" novalidate>
+                <div class="form-field">
+                  <label for="nickname-change-input">새 닉네임</label>
+                  <div class="nickname-row">
+                    <input id="nickname-change-input" name="nickname" type="text" autocomplete="nickname" maxlength="20" required aria-describedby="nickname-change-hint nickname-change-count nickname-change-error nickname-change-check-result">
+                    <button type="button" class="btn btn--secondary btn--small" id="nickname-change-check-btn">중복조회</button>
+                  </div>
+                  <div class="field-line">
+                    <p class="field-hint" id="nickname-change-hint">2자 이상 20자 이하, 한국어·영어만 쓸 수 있습니다.</p>
+                    <p class="field-hint nickname-count" id="nickname-change-count" aria-live="polite">0/20자</p>
+                  </div>
+                  <p class="form-error" id="nickname-change-error" role="alert"></p>
+                  <p class="nickname-check-result" id="nickname-change-check-result" role="status" aria-live="polite"></p>
+                </div>
+                <div class="login-actions">
+                  <button type="button" class="btn btn--secondary login-action-btn" id="nickname-change-cancel-btn">취소</button>
+                  <button type="submit" class="btn btn--primary login-action-btn" id="nickname-save-btn">저장하기</button>
+                </div>
+              </form>
+            </td></tr>
+            <tr><th scope="row">이메일</th><td id="my-email"></td></tr>
+            <tr><th scope="row">생년월일</th><td id="my-birth-date"></td></tr>
+            <tr><th scope="row">회원 상태</th><td id="my-membership-status"></td></tr>
+            <tr><th scope="row">체험 기간</th><td id="my-trial-period"></td></tr>
+            <tr><th scope="row">멤버십 기간</th><td id="my-paid-period"></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 생년월일 보정 (기존 계정용) -->
+      <div class="well" id="birthdate-fix-well" hidden>
+        <h3 class="well__title">생년월일 등록</h3>
+        <p class="field-hint" id="birthdate-fix-hint">기존 계정에 생년월일이 없어 아젠다 참여가 막혀 있습니다. 생년월일을 입력하면 바로 이용할 수 있습니다.</p>
+        <form id="birthdate-fix-form" class="form" novalidate>
+          <div class="form-field">
+            <span class="form-label" id="birthdate-fix-label">생년월일</span>
+            <div class="birthdate-row" role="group" aria-labelledby="birthdate-fix-label">
+              <label class="birthdate-part"><span>년</span><input id="birthdate-fix-year" type="number" inputmode="numeric" min="1900" max="2100" placeholder="예: 2000" required></label>
+              <label class="birthdate-part"><span>월</span><input id="birthdate-fix-month" type="number" inputmode="numeric" min="1" max="12" placeholder="예: 1" required></label>
+              <label class="birthdate-part"><span>일</span><input id="birthdate-fix-day" type="number" inputmode="numeric" min="1" max="31" placeholder="예: 1" required></label>
+            </div>
+          </div>
+          <p class="form-error" id="birthdate-fix-error" role="alert"></p>
+          <button type="submit" class="btn btn--primary form-submit">생년월일 저장하기</button>
+        </form>
+        <p class="status-message" id="birthdate-fix-status" role="status" aria-live="polite"></p>
+      </div>
+
+      <!-- 내가 댓글 단 아젠다 -->
+      <div class="well" id="my-comments-well">
+        <h3 class="well__title">내가 댓글 단 아젠다</h3>
+        <div id="my-commented-preview"></div>
+        <p class="field-hint"><button type="button" class="btn btn--secondary btn--small" id="my-comments-more-btn">더보기</button></p>
+      </div>
+
+      <!-- 무료체험 신청 (로그인 후 MY에서만) -->
+      <div class="well" id="trial-well">
+        <h3 class="well__title">무료체험</h3>
+        <p class="field-hint" id="trial-status-text"></p>
+        <p class="field-hint">신청하면 7일 동안 유료회원과 동일하게 이용할 수 있습니다.<br>실제 결제는 이루어지지 않고 카드정보도 수집하지 않습니다.</p>
+        <form id="trial-form" class="form" novalidate>
+          <button type="submit" class="btn btn--primary" id="trial-apply-btn">무료체험 신청하기</button>
+        </form>
+        <p class="form-error" id="trial-error" role="alert"></p>
+        <p class="status-message" id="trial-status" role="status" aria-live="polite"></p>
+      </div>
+
+      <!-- 마스터 전용: 회원 목록과 멤버십/비밀번호 관리 -->
+      <div class="well" id="master-well" hidden>
+        <h3 class="well__title">회원 관리 (마스터 전용)</h3>
+        <p class="field-hint">가입 회원의 닉네임과 이메일을 확인할 수 있고, 멤버십 기간을 시간 단위로 조정하거나 비밀번호를 리셋할 수 있습니다. 마스터 본인 계정은 리셋·조정 대상이 아닙니다.</p>
+        <div id="master-members"></div>
+        <h3 class="well__title" style="margin-top:1.5rem">어젠다 제안 검토 (마스터 전용)</h3>
+        <p class="field-hint">고객이 제안한 어젠다가 여기에 들어옵니다. 승인하면 어젠다 목록에 게시되고, 거절하면 제안자에게 안내됩니다.</p>
+        <div id="master-proposals"></div>
+        <p class="form-error" id="master-error" role="alert"></p>
+        <p class="status-message" id="master-status" role="status" aria-live="polite"></p>
+        <button type="button" class="btn btn--secondary" id="master-refresh-btn">회원 목록 다시 불러오기</button>
+      </div>
+
+      <div class="well">
+        <table class="ledger">
+          <tbody>
+            <tr>
+              <th scope="row">현재 닉네임</th>
+              <td class="ledger__figure" id="profile-current-nickname"></td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="field-hint" id="profile-cooldown-hint">가입 후 7일 이내에는 1회 즉시 변경할 수 있고, 이후에는 마지막 변경 후 30일이 지나야 다시 바꿀 수 있습니다.</p>
+        <p class="field-hint" id="profile-next-change"></p>
+        <p class="field-hint">이름을 바꾸면 과거 글·대댓글의 표시 이름도 새 이름으로 바뀝니다.</p>
+      </div>
+
+      <p class="status-message" id="profile-status" role="status" aria-live="polite"></p>
+
+      <!-- 논총 동의 철회 / 재동의 -->
+      <div class="well" id="nontong-well">
+        <h3 class="well__title">월간 논총 활용 동의</h3>
+        <p class="field-hint" id="nontong-status-text"></p>
+        <div class="check-field check-field--flush">
+          <input id="nontong-toggle" name="nontongConsent" type="checkbox">
+          <label for="nontong-toggle">월간 논총에 제 글을 2차 활용하는 데 동의합니다</label>
+        </div>
+        <p class="form-error" id="nontong-error" role="alert"></p>
+        <button type="button" class="btn btn--secondary" id="nontong-save-btn">동의 상태 저장</button>
+        <p class="status-message" id="nontong-status" role="status" aria-live="polite"></p>
+      </div>
+
+      <!-- 회원 탈퇴 신청 (MY 최하단) -->
+      <div class="well" id="withdraw-apply-well">
+        <h3 class="well__title">회원 탈퇴</h3>
+        <p class="field-hint">탈퇴를 원하시면 아래 버튼을 눌러 탈퇴 페이지로 이동해 주세요. 작성한 글 목록을 확인하고 파기할 글을 선택할 수 있습니다.</p>
+        <button type="button" class="btn btn--secondary" id="withdraw-apply-btn">탈퇴 신청</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 회원 탈퇴 전용 페이지 -->
+  <section class="view" id="view-withdraw" aria-labelledby="withdraw-title" hidden>
+    <div class="container container--narrow">
+      <p class="back-link">
+        <button type="button" class="btn btn--ghost btn--small" data-show-view="profile">MY로 돌아가기</button>
+      </p>
+      <h2 class="section__title opens" id="withdraw-title" tabindex="-1">회원 탈퇴</h2>
+      <div class="well">
+        <p class="field-hint">탈퇴 전에 작성한 글과 대댓글 목록을 보여 드립니다. 아래에서 파기할 글을 체크하면 함께 삭제되고, 체크하지 않은 글은 작성자 익명("탈퇴한 회원")으로 보존됩니다. 계정과 로그인 정보는 삭제됩니다.</p>
+        <div id="withdraw-posts"></div>
+        <form id="withdraw-form" class="form" novalidate>
+          <div class="form-field">
+            <label for="withdraw-password">현재 비밀번호</label>
+            <input id="withdraw-password" name="password" type="password" autocomplete="current-password" required>
+          </div>
+          <p class="form-error" id="withdraw-error" role="alert"></p>
+          <button type="submit" class="btn btn--secondary form-submit">탈퇴하기</button>
+        </form>
+        <p class="status-message" id="withdraw-status" role="status" aria-live="polite"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- (무료체험 신청은 로그인 후 MY 페이지로 이동했습니다) -->
+</main>
+
+<footer class="colophon">
+  <div class="container colophon__inner">
+    <p class="colophon__name">디지털 커피하우스</p>
+    <p>가입, 사색, 대댓글, 신고, 신청 기록은 서버에서 처리됩니다. 실시간 결제는 이루어지지 않으며, 신청 접수만 기록합니다.</p>
+    <p>회원 글의 권리는 작성자에게 있습니다.</p>
+  </div>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>
