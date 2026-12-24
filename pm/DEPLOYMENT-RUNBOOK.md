@@ -100,7 +100,7 @@ curl.exe -i -X PATCH https://<배포주소>/api/admin/posts/<글ID>/hide -H "X-A
 ```
 
 - 토큰 값은 화면·로그에 남기지 않는다. 검증 기록에는 상태코드만 남긴다. **[제안]**
-- 주의: 현행 관리자 API는 사색 숨김만 지원하며 대댓글 숨김은 없다. **[사실]** (CMP-R07)
+- 주의(2026-12-24 현행화): 관리자 API는 사색 숨김(`PATCH /api/admin/posts/:postId/hide`)과 대댓글 숨김(`PATCH /api/admin/replies/:replyId/hide`)을 모두 지원한다. 둘 다 `X-Admin-Token` 헤더로 검증하며, 토큰 미설정 시 `503`, 오류 토큰은 `401`을 반환한다. **[사실: server/server.js `handleAdminHidePost`·`handleAdminHideReply` 기준]** (구 문서의 "대댓글 숨김 없음" 표기는 코드 반영 전 기준이었음)
 
 ### 5.3 가입·이용 플로우 검증
 
