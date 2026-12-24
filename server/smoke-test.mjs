@@ -56,6 +56,44 @@ async function waitForHealth(base, timeoutMs = 15000) {
   return false;
 }
 
+// 보조 서버 인스턴스: 운영/개발 환경별 보안 동작과 구 DB 마이그레이션을 검증할 때 사용합니다.
+async function startExtraServer(name, envOverrides, setupDb) {
+  const extraTmp = fs.mkdtempSync(path.join(os.tmpdir(), `coffeehouse-${name}-`));
+  const extraDb = path.join(extraTmp, "test.db");
+  if (setupDb) setupDb(extraDb);
+  const port = await pickFreePort();
+  const base = `http://127.0.0.1:${port}`;
+  let log = "";
+  const proc = spawn(process.execPath, [path.join(SERVER_DIR, "server.js")], {
+    cwd: PROJECT_ROOT,
+    env: {
+      ...process.env,
+      HOST: "127.0.0.1",
+      PORT: String(port),
+      DATABASE_PATH: extraDb,
+      DATA_ENCRYPTION_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+      ADMIN_TOKEN: adminToken,
+      ...envOverrides,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  proc.stdout.on("data", (d) => { log += d.toString(); });
+  proc.stderr.on("data", (d) => { log += d.toString(); });
+  const healthy = await waitForHealth(base);
+  return {
+    base,
+    dbPath: extraDb,
+    healthy,
+    getLog: () => log,
+    stop: async () => {
+      try { proc.kill(); } catch {}
+      await new Promise((r) => setTimeout(r, 200));
+      try { proc.kill("SIGKILL"); } catch {}
+      try { fs.rmSync(extraTmp, { recursive: true, force: true }); } catch {}
+    },
+  };
+}
+
 // 쿠키를 직접 관리합니다 (Node fetch는 쿠키 저장을 자동화하지 않습니다).
 class Client {
   constructor(base) {
@@ -166,6 +204,10 @@ async function main() {
     DATABASE_PATH: dbPath,
     ADMIN_TOKEN: adminToken,
     MASTER_EMAIL: "master-smoke@example.com",
+    // 테스트 픽스처: MASTER_EMAIL 부트스트랩 가입을 명시적으로 허용합니다. (기본값은 자동 부여하지 않음)
+    ALLOW_MASTER_SIGNUP: "true",
+    NODE_ENV: "test",
+    DEV_ECHO_RESET_LINK: "",
     DATA_ENCRYPTION_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
     SMTP_HOST: "127.0.0.1",
     SMTP_PORT: String(smtpPort),
@@ -214,7 +256,7 @@ async function main() {
             typeof a.question === "string" &&
             typeof a.minAge === "number" &&
             Object.keys(a).sort().join(",") ===
-              "adultEligibleBirthYear,key,minAge,question,restriction,title" &&
+              "adultEligibleBirthYear,category,categoryLabel,key,minAge,question,restriction,title" &&
             (a.restriction !== "adult" ||
               (a.minAge === 19 &&
                 a.adultEligibleBirthYear === expectedAdultBirthYear))
@@ -1173,8 +1215,26 @@ async function main() {
     check(
       "password reset flow: request link, confirm once, login with new password",
       req.status === 200 && !!token && badToken.status === 400 && mismatch.status === 400 &&
-        changed.status === 200 && reuse.status === 400 && loginNew.status === 200 && loginOld.status === 401 && req.json?.mailSent === true,
+        changed.status === 200 && reuse.status === 400 && loginNew.status === 200 && loginOld.status === 401,
       `req=${req.status} mailSent=${req.json?.mailSent} token=${!!token} bad=${badToken.status} mismatch=${mismatch.status} changed=${changed.status} reuse=${reuse.status} newLogin=${loginNew.status} oldLogin=${loginOld.status}`
+    );
+    // 기본 응답은 토큰·만료시각·발송여부를 반환하지 않고, 없는 계정과 동일한 응답을 반환해야 합니다.
+    const reqKeys = Object.keys(req.json || {}).sort().join(",");
+    const leakedFields = ["resetPath", "expiresAt", "mailSent", "smtpConfigured"].filter(
+      (k) => Object.prototype.hasOwnProperty.call(req.json || {}, k)
+    );
+    const nonexistentReq = await guest.post("/api/auth/password-reset/request", {
+      email: `nouser-${Date.now()}@example.com`,
+    });
+    check(
+      "password reset response hides token and account existence by default",
+      req.status === 200 &&
+        reqKeys === "message,ok" &&
+        leakedFields.length === 0 &&
+        !String(req.text || "").includes("token=") &&
+        nonexistentReq.status === 200 &&
+        nonexistentReq.text === req.text,
+      `reqKeys=${reqKeys} leaked=${leakedFields.join(",")} reqBody=${(req.text || "").slice(0, 200)} nonexistent=${nonexistentReq.status}/${(nonexistentReq.text || "").slice(0, 200)}`
     );
   }
 
@@ -1274,6 +1334,199 @@ async function main() {
         deniedReview.status === 403 && guestCreate.status === 401,
       `created=${created.status} myList=${myList.status} denied=${deniedReview.status} guest=${guestCreate.status}`
     );
+  }
+
+  // --- 회귀(High): 신고 이력이 있는 회원도 탈퇴가 성공하고 신고자 정보가 익명화되어야 합니다 ---
+  {
+    const { DatabaseSync } = await import("node:sqlite");
+    const reportLeaver = new Client(baseUrl);
+    const reportEmail = `reportleaver-${Date.now()}@example.com`;
+    const reportReg = await reportLeaver.post("/api/auth/register", {
+      email: reportEmail,
+      password: "reportleaver-12",
+      nickname: "신고탈퇴 테스터",
+      termsConsent: true,
+      birthDate: "1991-06-06",
+    });
+    const reportUserId = reportReg.json?.user?.id;
+    await reportLeaver.post("/api/agendas/part2/reflections", {
+      body: "신고 후 탈퇴 회귀 테스트를 위해 제출하는 사색 문장입니다. 충분히 깁니다.",
+    });
+    const board = await reportLeaver.get("/api/agendas/part2");
+    const targetPost = (board.json?.posts || []).find((p) => !p.mine);
+    const reportTargetId = targetPost?.id || "";
+    const reportMade = await reportLeaver.post("/api/reports", {
+      targetType: "post",
+      targetId: reportTargetId,
+      reason: "신고 후 탈퇴 회귀 테스트 신고입니다.",
+    });
+    const reportWithdraw = await reportLeaver.post("/api/users/me/withdraw", {
+      password: "reportleaver-12",
+    });
+    const reRegister = new Client(baseUrl);
+    const reReg = await reRegister.post("/api/auth/register", {
+      email: reportEmail,
+      password: "reportleaver-new-12",
+      nickname: "신고탈퇴 재가입",
+      termsConsent: true,
+      birthDate: "1991-06-06",
+    });
+    const rawDbReport = new DatabaseSync(dbPath);
+    const reportColInfo = rawDbReport.prepare("PRAGMA table_info(reports)").all().find((c) => c.name === "reporter_id");
+    const leftReports = rawDbReport.prepare("SELECT COUNT(*) AS c FROM reports WHERE reporter_id = ?").get(reportUserId).c;
+    const anonymizedReports = reportTargetId
+      ? rawDbReport.prepare("SELECT COUNT(*) AS c FROM reports WHERE target_id = ? AND reporter_id IS NULL AND reason = ''").get(reportTargetId).c
+      : 0;
+    rawDbReport.close();
+    check(
+      "report -> withdraw -> re-register: withdraw succeeds with report history and anonymizes reporter_id",
+      reportReg.status === 201 && reportMade.status === 201 &&
+        reportWithdraw.status === 200 &&
+        reportColInfo && reportColInfo.notnull === 0 &&
+        leftReports === 0 && anonymizedReports >= 1 &&
+        reReg.status === 201 && reReg.json?.user?.email === reportEmail,
+      `reg=${reportReg.status} report=${reportMade.status} withdraw=${reportWithdraw.status} notnull=${reportColInfo?.notnull} left=${leftReports} anonymized=${anonymizedReports} reReg=${reReg.status}`
+    );
+  }
+
+  // --- 회귀(High/Critical): 운영 환경 설정에서 구 DB 마이그레이션·마스터 부여·재설정 누출·무료체험 1회를 검증 ---
+  {
+    const { DatabaseSync } = await import("node:sqlite");
+    const legacySetup = (file) => {
+      const legacyDb = new DatabaseSync(file);
+      // 구 DB 픽스처: users 테이블 없이 reports 행만 있어도 되도록 FK 검사를 끕니다.
+      legacyDb.exec("PRAGMA foreign_keys = OFF;");
+      legacyDb.exec(`CREATE TABLE reports (
+        id TEXT PRIMARY KEY,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        reporter_id TEXT NOT NULL REFERENCES users(id),
+        reason TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'received',
+        created_at TEXT NOT NULL
+      )`);
+      legacyDb.prepare(
+        "INSERT INTO reports (id, target_type, target_id, reporter_id, reason, status, created_at) VALUES (?, ?, ?, ?, ?, 'received', ?)"
+      ).run("legacy-report-1", "post", "seed-post-1", "legacy-reporter-1", "legacy reason", "2026-12-01T00:00:00.000Z");
+      legacyDb.close();
+    };
+    const extra = await startExtraServer(
+      "prod",
+      {
+        NODE_ENV: "production",
+        DEV_ECHO_RESET_LINK: "true",
+        ALLOW_MASTER_SIGNUP: "",
+        MASTER_EMAIL: "master-prod@example.com",
+        SMTP_HOST: "",
+        SMTP_FROM: "",
+        SMTP_USER: "",
+        SMTP_PASS: "",
+      },
+      legacySetup
+    );
+
+    // 1) 구 스키마(reporter_id NOT NULL) DB 마이그레이션
+    const checkDb = new DatabaseSync(extra.dbPath);
+    const migratedCol = checkDb.prepare("PRAGMA table_info(reports)").all().find((c) => c.name === "reporter_id");
+    const legacyRow = checkDb.prepare("SELECT * FROM reports WHERE id = ?").get("legacy-report-1");
+    checkDb.close();
+    check(
+      "migration: legacy reports.reporter_id NOT NULL becomes nullable and keeps existing rows",
+      extra.healthy && migratedCol && migratedCol.notnull === 0 &&
+        legacyRow && legacyRow.reporter_id === "legacy-reporter-1" && legacyRow.reason === "legacy reason",
+      `healthy=${extra.healthy} notnull=${migratedCol?.notnull} row=${JSON.stringify(legacyRow)}`
+    );
+
+    // 2) MASTER_EMAIL 가입만으로 마스터가 되지 않음 (ALLOW_MASTER_SIGNUP 미설정)
+    const prodMaster = new Client(extra.base);
+    const prodMasterReg = await prodMaster.post("/api/auth/register", {
+      email: "master-prod@example.com",
+      password: "master-prod-12",
+      nickname: "운영 마스터 후보",
+      termsConsent: true,
+      birthDate: "1990-01-01",
+    });
+    const prodMasterMembers = await prodMaster.get("/api/master/members");
+    check(
+      "master: signup with MASTER_EMAIL is not master without ALLOW_MASTER_SIGNUP",
+      prodMasterReg.status === 201 && prodMasterReg.json?.user?.isMaster === false &&
+        prodMasterReg.json?.user?.role === "user" && prodMasterMembers.status === 403,
+      `reg=${prodMasterReg.status} isMaster=${prodMasterReg.json?.user?.isMaster} role=${prodMasterReg.json?.user?.role} members=${prodMasterMembers.status}`
+    );
+
+    // 3) 운영(production) + DEV_ECHO_RESET_LINK=true + SMTP 미설정: 응답·로그 모두 토큰 비노출
+    const prodResetUser = new Client(extra.base);
+    const prodResetEmail = `prodreset-${Date.now()}@example.com`;
+    await prodResetUser.post("/api/auth/register", {
+      email: prodResetEmail,
+      password: "prodreset-12",
+      nickname: "운영 재설정 테스터",
+      termsConsent: true,
+      birthDate: "1992-02-02",
+    });
+    const prodResetGuest = new Client(extra.base);
+    const prodReset = await prodResetGuest.post("/api/auth/password-reset/request", { email: prodResetEmail });
+    await new Promise((r) => setTimeout(r, 200));
+    const prodResetLog = extra.getLog();
+    const prodResetKeys = Object.keys(prodReset.json || {}).sort().join(",");
+    check(
+      "password reset in production: no token in response nor log even when DEV_ECHO_RESET_LINK=true",
+      prodReset.status === 200 && prodResetKeys === "message,ok" &&
+        !prodResetLog.includes("reset-password?token=") && !prodResetLog.includes(prodResetEmail) &&
+        !prodResetLog.includes("token=") && prodResetLog.includes("재설정 메일을 발송하지 못했습니다"),
+      `status=${prodReset.status} keys=${prodResetKeys} logHasToken=${prodResetLog.includes("reset-password?token=")} logHasEmail=${prodResetLog.includes(prodResetEmail)} body=${(prodReset.text || "").slice(0, 200)}`
+    );
+
+    // 4) 무료체험 1회 제한: 첫 신청 201, 같은 Idempotency-Key 재전송은 멱등 재생 201, 새 신청은 409
+    const firstTrial = await prodResetUser.post("/api/applications", { source: "smoke-trial-once" }, { "Idempotency-Key": "trial-once-key" });
+    const replayTrial = await prodResetUser.post("/api/applications", { source: "smoke-trial-once" }, { "Idempotency-Key": "trial-once-key" });
+    const secondTrial = await prodResetUser.post("/api/applications", { source: "smoke-trial-once-2" }, { "Idempotency-Key": "trial-once-key-2" });
+    check(
+      "free trial: granted once, same Idempotency-Key replays, second trial request returns 409",
+      firstTrial.status === 201 && firstTrial.json?.user?.membershipStatus === "trial" &&
+        replayTrial.status === 201 && replayTrial.json?.idempotentReplay === true &&
+        replayTrial.json?.application?.id === firstTrial.json?.application?.id &&
+        secondTrial.status === 409 && String(secondTrial.json?.error || "").includes("무료체험은 계정당 1회만"),
+      `first=${firstTrial.status}/${firstTrial.json?.user?.membershipStatus} replay=${replayTrial.status}/${replayTrial.json?.idempotentReplay} second=${secondTrial.status}/${secondTrial.json?.error}`
+    );
+
+    await extra.stop();
+  }
+
+  // --- 비운영(development) + DEV_ECHO_RESET_LINK=true: 로컬 개발 확인용 에코만 허용 ---
+  {
+    const devEcho = await startExtraServer("devecho", {
+      NODE_ENV: "development",
+      DEV_ECHO_RESET_LINK: "true",
+      ALLOW_MASTER_SIGNUP: "",
+      MASTER_EMAIL: "",
+      SMTP_HOST: "",
+      SMTP_FROM: "",
+      SMTP_USER: "",
+      SMTP_PASS: "",
+    });
+    const devUser = new Client(devEcho.base);
+    const devEmail = `devecho-${Date.now()}@example.com`;
+    await devUser.post("/api/auth/register", {
+      email: devEmail,
+      password: "devecho-12",
+      nickname: "개발 에코 테스터",
+      termsConsent: true,
+      birthDate: "1993-03-03",
+    });
+    const devGuest = new Client(devEcho.base);
+    const devReset = await devGuest.post("/api/auth/password-reset/request", { email: devEmail });
+    await new Promise((r) => setTimeout(r, 200));
+    const devLog = devEcho.getLog();
+    check(
+      "password reset dev echo: DEV_ECHO_RESET_LINK=true in non-production returns resetPath and logs it",
+      devEcho.healthy && devReset.status === 200 &&
+        typeof devReset.json?.resetPath === "string" &&
+        devReset.json.resetPath.startsWith("/reset-password?token=") &&
+        devReset.json?.mailSent === false && devLog.includes(devReset.json.resetPath),
+      `healthy=${devEcho.healthy} status=${devReset.status} keys=${Object.keys(devReset.json || {}).join(",")} logHasResetPath=${typeof devReset.json?.resetPath === "string" && devLog.includes(devReset.json.resetPath)}`
+    );
+    await devEcho.stop();
   }
 
 }

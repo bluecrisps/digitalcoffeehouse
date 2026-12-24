@@ -62,10 +62,14 @@ const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
 // 마스터 계정: 이 이메일로 가입한 계정만 마스터 권한을 가집니다. 미설정 시 마스터 기능은 꺼집니다.
 // 마스터는 로그인 세션으로 인증하며, 회원 목록 조회와 멤버십 기간 조정을 할 수 있습니다.
 const MASTER_EMAIL = String(process.env.MASTER_EMAIL || "").trim().toLowerCase();
+// 마스터 권한 부여: MASTER_EMAIL과 일치해도 가입만으로는 자동 부여하지 않습니다.
+// 최초 부트스트랩/테스트에서만 ALLOW_MASTER_SIGNUP=true로 명시적으로 허용하고, 부여 후에는 끄는 것을 권장합니다.
+const ALLOW_MASTER_SIGNUP = String(process.env.ALLOW_MASTER_SIGNUP || "").trim() === "true";
 // COOKIE_SECURE=true일 때만 세션 쿠키에 Secure 속성을 붙입니다. 기본값(미설정)에서는 붙이지 않아 로컬 HTTP 개발을 깨지 않습니다.
 const COOKIE_SECURE = String(process.env.COOKIE_SECURE || "").trim() === "true";
 // SMTP 설정: SMTP_HOST와 SMTP_FROM이 모두 있을 때만 비밀번호 재설정 메일을 실제로 발송합니다.
-// 없으면 링크를 응답/로그로 안내합니다(로컬 개발용). 값을 채우면 코드 수정 없이 발송이 시작됩니다.
+// 없으면 발송하지 않고 계정 존재 여부와 무관한 공통 안내만 반환합니다.
+// 로컬에서 재설정 링크를 직접 확인해야 할 때만 DEV_ECHO_RESET_LINK=true(비운영 한정)를 명시합니다.
 const SMTP_HOST = String(process.env.SMTP_HOST || "").trim();
 const SMTP_PORT = (() => {
   const n = Number.parseInt(process.env.SMTP_PORT || "587", 10);
@@ -77,6 +81,12 @@ const SMTP_PASS = String(process.env.SMTP_PASS || "");
 const SMTP_FROM = String(process.env.SMTP_FROM || "").trim();
 const MAIL_FROM_NAME = String(process.env.MAIL_FROM_NAME || "디지털 커피하우스").trim() || "디지털 커피하우스";
 const SMTP_CONFIGURED = !!(SMTP_HOST && SMTP_FROM);
+// 운영 여부. production에서는 개발용 재설정 링크 에코를 항상 끕니다.
+const IS_PRODUCTION = String(process.env.NODE_ENV || "").trim().toLowerCase() === "production";
+// 비밀번호 재설정 링크(토큰 포함)를 응답·로그에 노출하는 개발/테스트 전용 명시적 옵트인.
+// DEV_ECHO_RESET_LINK=true 이고 NODE_ENV !== production 일 때만 동작합니다.
+const DEV_ECHO_RESET_LINK =
+  String(process.env.DEV_ECHO_RESET_LINK || "").trim() === "true" && !IS_PRODUCTION;
 // 개인정보 암호화 키 (이메일·닉네임). 32바이트 hex(64자) 또는 base64 32바이트를 지원합니다.
 // 미설정 시 로컬 개발용으로 DB 파일 옆 .encryption-key 파일에서 읽거나 새로 생성합니다.
 // 운영에서는 반드시 환경변수로 주입하고, 키를 잃으면 암호화된 이메일을 복호화할 수 없습니다.
@@ -129,6 +139,7 @@ function adultCutoffBirthYear(onDate) {
 // 탈퇴 시 한 번에 파기할 수 있는 본인 게시물/대댓글 최대 개수 (요청 본문 보호용 상한).
 const MAX_DESTROY_PER_WITHDRAW = 500;
 // 무료체험: MY 페이지에서 신청한 회원은 신청 시점부터 168시간 동안 유료회원과 동일하게 이용할 수 있습니다.
+// 무료체험은 계정당 1회만 허용합니다(trial_started_at은 실제 신청 시점에 기록).
 const TRIAL_DURATION_MS = 168 * 60 * 60 * 1000;
 const MEMBERSHIP_FREE = "free";
 const MEMBERSHIP_TRIAL = "trial";
@@ -281,7 +292,7 @@ CREATE TABLE IF NOT EXISTS reports (
   id TEXT PRIMARY KEY,
   target_type TEXT NOT NULL,
   target_id TEXT NOT NULL,
-  reporter_id TEXT NOT NULL REFERENCES users(id),
+  reporter_id TEXT REFERENCES users(id),
   reason TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'received',
   created_at TEXT NOT NULL
@@ -430,6 +441,54 @@ try {
   }
 } catch (err) {
   console.warn(`trial_started_at 스키마 마이그레이션에 실패했습니다: ${err.message}`);
+}
+// 구 스키마의 reports.reporter_id NOT NULL을 nullable로 맞춥니다. (신고 이력이 있으면 탈퇴 시 익명화가 실패하던 문제)
+// SQLite는 컬럼 제약 변경을 지원하지 않으므로 테이블을 재생성해 옮깁니다. (신규 DB는 위 스키마가 이미 nullable)
+try {
+  const reportCol = db.prepare("PRAGMA table_info(reports)").all().find((c) => c.name === "reporter_id");
+  if (reportCol && reportCol.notnull) {
+    const reportCols = db.prepare("PRAGMA table_info(reports)").all().map((c) => c.name);
+    const reportColList = reportCols.join(", ");
+    // trial_started_at 마이그레이션과 같은 이유로 트랜잭션 밖에서 FK를 끄고, finally에서 복구합니다.
+    db.exec("PRAGMA legacy_alter_table = ON");
+    db.exec("PRAGMA foreign_keys = OFF");
+    db.exec("BEGIN");
+    try {
+      db.exec(`CREATE TABLE reports_new (
+        id TEXT PRIMARY KEY,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        reporter_id TEXT REFERENCES users(id),
+        reason TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'received',
+        created_at TEXT NOT NULL
+      )`);
+      db.exec(`INSERT INTO reports_new (${reportColList}) SELECT ${reportColList} FROM reports`);
+      db.exec("ALTER TABLE reports RENAME TO reports_old_notnull");
+      db.exec("ALTER TABLE reports_new RENAME TO reports");
+      db.exec("DROP TABLE reports_old_notnull");
+      db.exec("COMMIT");
+    } catch (err) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw err;
+    } finally {
+      try { db.exec("PRAGMA foreign_keys = ON"); } catch {}
+      try { db.exec("PRAGMA legacy_alter_table = OFF"); } catch {}
+    }
+  }
+} catch (err) {
+  console.warn(`reports.reporter_id 스키마 마이그레이션에 실패했습니다: ${err.message}`);
+}
+// 무료체험 1회 규칙: trial_started_at은 실제 신청 시점에만 기록합니다.
+// 과거 가입 시 자동 기록된 값 중, 체험을 한 번도 시작하지 않은 회원(무료 상태·신청 이력 없음)은 NULL로 되돌립니다.
+try {
+  db.prepare(
+    `UPDATE users SET trial_started_at = NULL
+     WHERE trial_started_at IS NOT NULL AND applied_at IS NULL AND trial_ends_at IS NULL
+       AND membership_status = 'free' AND withdrawn_at IS NULL`
+  ).run();
+} catch (err) {
+  console.warn(`trial_started_at 1회 규칙 마이그레이션에 실패했습니다: ${err.message}`);
 }
 // 모의 신청 멱등성 키 컬럼 마이그레이션 (기존 DB)
 // 주의: 구 DB에서는 컬럼이 없으므로, 인덱스는 컬럼 마이그레이션 이후에만 만들 수 있습니다.
@@ -675,9 +734,10 @@ function logEvent(type, userId, detail) {
 
 function isMasterUser(row) {
   if (!row || !MASTER_EMAIL) return false;
+  // 가입 시 이메일 일치만으로 마스터가 되지 않도록, role='master'이면서 MASTER_EMAIL과 일치할 때만 인정합니다.
+  if (row.role !== "master") return false;
   const email = readEmail(row);
-  if (email && String(email).trim().toLowerCase() === MASTER_EMAIL) return true;
-  return row.role === "master" && !!MASTER_EMAIL;
+  return !!email && String(email).trim().toLowerCase() === MASTER_EMAIL;
 }
 
 function membershipOf(row) {
@@ -1276,7 +1336,8 @@ function handleRegister(req, res, body) {
     nontongConsent: nontongConsent ? 1 : 0,
     nontongConsentedAt: nontongConsent ? now : null,
     termsConsentedAt: now,
-    trialStartedAt: now,
+    // 무료체험 시작 시각은 실제 체험 신청(POST /api/applications) 시점에 기록합니다. (계정당 1회)
+    trialStartedAt: null,
     birthDate,
     createdAt: now,
   };
@@ -1297,7 +1358,7 @@ function handleRegister(req, res, body) {
       null,
       MEMBERSHIP_FREE,
       null,
-      MASTER_EMAIL && email === MASTER_EMAIL ? "master" : "user",
+      MASTER_EMAIL && email === MASTER_EMAIL && ALLOW_MASTER_SIGNUP ? "master" : "user",
       user.birthDate,
       user.createdAt
     );
@@ -1560,10 +1621,11 @@ async function handlePasswordResetRequest(req, res, body) {
   if (!isValidEmail(email)) {
     throw new HttpError(400, "이메일 형식으로 입력해 주세요.");
   }
+  // 계정 존재 여부를 노출하지 않도록, 존재하지 않거나 탈퇴한 계정도 같은 안내를 반환합니다.
+  const RESET_REQUEST_MESSAGE = "가입한 이메일이면 비밀번호 재설정 링크를 보냈습니다.";
   const user = q.userByEmail.get(emailHashOf(email), encryptEmail(email));
-  // 계정 존재 여부를 노출하지 않습니다. 존재하지 않거나 탈퇴한 계정도 같은 안내를 반환합니다.
   if (!user || user.withdrawn_at) {
-    sendJson(res, 200, { ok: true, message: "가입한 이메일이면 비밀번호 재설정 링크를 보냈습니다." });
+    sendJson(res, 200, { ok: true, message: RESET_REQUEST_MESSAGE });
     return;
   }
   const token = crypto.randomBytes(32).toString("base64url");
@@ -1580,24 +1642,36 @@ async function handlePasswordResetRequest(req, res, body) {
     try {
       mailSent = await sendPasswordResetEmail(email, resetUrl);
     } catch (err) {
+      // 오류 메시지에만 의존하고 이메일·토큰은 로그에 남기지 않습니다.
       try { console.warn(`[password-reset] SMTP 발송 실패: ${err.message}`); } catch {}
       mailSent = false;
     }
   }
   if (!mailSent) {
-    try { console.log(`[password-reset] ${email} ${resetPath} (expires ${expiresAt.toISOString()})`); } catch {}
+    if (DEV_ECHO_RESET_LINK) {
+      // 개발/테스트 전용 명시적 옵트인(비운영 한정): 로컬 확인용으로만 링크를 남깁니다.
+      try { console.log(`[password-reset] ${email} ${resetPath} (expires ${expiresAt.toISOString()})`); } catch {}
+    } else if (IS_PRODUCTION) {
+      // 운영에서는 최소한의 비밀값 없는 경고만 남깁니다(이메일·토큰·경로 없음).
+      try { console.warn("[password-reset] 재설정 메일을 발송하지 못했습니다. SMTP 설정을 확인해 주세요."); } catch {}
+    } else {
+      try { console.warn("[password-reset] 재설정 메일이 발송되지 않았습니다. 로컬에서 링크 확인이 필요하면 DEV_ECHO_RESET_LINK=true를 설정하세요."); } catch {}
+    }
   }
   logEvent("password_reset_requested", user.id, { mailSent });
-  sendJson(res, 200, {
-    ok: true,
-    message: mailSent
-      ? "가입한 이메일이면 비밀번호 재설정 링크를 보냈습니다. 30분 안에 링크를 열어 새 비밀번호를 설정해 주세요."
-      : "가입한 이메일이면 비밀번호 재설정 링크를 보냈습니다. 30분 안에 링크를 열어 새 비밀번호를 설정해 주세요.",
-    resetPath: mailSent ? undefined : resetPath,
-    expiresAt: expiresAt.toISOString(),
-    mailSent,
-    smtpConfigured: SMTP_CONFIGURED,
-  });
+  // 기본(그리고 항상 운영) 응답은 계정 존재 여부·메일 발송 여부를 드러내지 않는 공통 안내만 반환합니다.
+  if (DEV_ECHO_RESET_LINK) {
+    sendJson(res, 200, {
+      ok: true,
+      message: RESET_REQUEST_MESSAGE,
+      resetPath,
+      expiresAt: expiresAt.toISOString(),
+      mailSent,
+      smtpConfigured: SMTP_CONFIGURED,
+    });
+    return;
+  }
+  sendJson(res, 200, { ok: true, message: RESET_REQUEST_MESSAGE });
 }
 
 function handlePasswordResetConfirm(req, res, body) {
@@ -1953,6 +2027,11 @@ function handleCreateApplication(req, res, body) {
 
   const ip = req.socket.remoteAddress || "unknown";
   checkApplicationRateLimit(ip, email);
+
+  // 무료체험은 계정당 1회만 허용합니다. 같은 Idempotency-Key 재전송은 위에서 멱등 재생으로 처리됩니다.
+  if (user.trial_started_at) {
+    throw new HttpError(409, "무료체험은 계정당 1회만 신청할 수 있습니다.");
+  }
 
   const now = nowIso();
   const trialEndsAt = new Date(Date.now() + TRIAL_DURATION_MS).toISOString();
