@@ -62,10 +62,14 @@ const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
 // 마스터 계정: 이 이메일로 가입한 계정만 마스터 권한을 가집니다. 미설정 시 마스터 기능은 꺼집니다.
 // 마스터는 로그인 세션으로 인증하며, 회원 목록 조회와 멤버십 기간 조정을 할 수 있습니다.
 const MASTER_EMAIL = String(process.env.MASTER_EMAIL || "").trim().toLowerCase();
+// 마스터 권한 부여: MASTER_EMAIL과 일치해도 가입만으로는 자동 부여하지 않습니다.
+// 최초 부트스트랩/테스트에서만 ALLOW_MASTER_SIGNUP=true로 명시적으로 허용하고, 부여 후에는 끄는 것을 권장합니다.
+const ALLOW_MASTER_SIGNUP = String(process.env.ALLOW_MASTER_SIGNUP || "").trim() === "true";
 // COOKIE_SECURE=true일 때만 세션 쿠키에 Secure 속성을 붙입니다. 기본값(미설정)에서는 붙이지 않아 로컬 HTTP 개발을 깨지 않습니다.
 const COOKIE_SECURE = String(process.env.COOKIE_SECURE || "").trim() === "true";
 // SMTP 설정: SMTP_HOST와 SMTP_FROM이 모두 있을 때만 비밀번호 재설정 메일을 실제로 발송합니다.
-// 없으면 링크를 응답/로그로 안내합니다(로컬 개발용). 값을 채우면 코드 수정 없이 발송이 시작됩니다.
+// 없으면 발송하지 않고 계정 존재 여부와 무관한 공통 안내만 반환합니다.
+// 로컬에서 재설정 링크를 직접 확인해야 할 때만 DEV_ECHO_RESET_LINK=true(비운영 한정)를 명시합니다.
 const SMTP_HOST = String(process.env.SMTP_HOST || "").trim();
 const SMTP_PORT = (() => {
   const n = Number.parseInt(process.env.SMTP_PORT || "587", 10);
@@ -77,6 +81,12 @@ const SMTP_PASS = String(process.env.SMTP_PASS || "");
 const SMTP_FROM = String(process.env.SMTP_FROM || "").trim();
 const MAIL_FROM_NAME = String(process.env.MAIL_FROM_NAME || "디지털 커피하우스").trim() || "디지털 커피하우스";
 const SMTP_CONFIGURED = !!(SMTP_HOST && SMTP_FROM);
+// 운영 여부. production에서는 개발용 재설정 링크 에코를 항상 끕니다.
+const IS_PRODUCTION = String(process.env.NODE_ENV || "").trim().toLowerCase() === "production";
+// 비밀번호 재설정 링크(토큰 포함)를 응답·로그에 노출하는 개발/테스트 전용 명시적 옵트인.
+// DEV_ECHO_RESET_LINK=true 이고 NODE_ENV !== production 일 때만 동작합니다.
+const DEV_ECHO_RESET_LINK =
+  String(process.env.DEV_ECHO_RESET_LINK || "").trim() === "true" && !IS_PRODUCTION;
 // 개인정보 암호화 키 (이메일·닉네임). 32바이트 hex(64자) 또는 base64 32바이트를 지원합니다.
 // 미설정 시 로컬 개발용으로 DB 파일 옆 .encryption-key 파일에서 읽거나 새로 생성합니다.
 // 운영에서는 반드시 환경변수로 주입하고, 키를 잃으면 암호화된 이메일을 복호화할 수 없습니다.
@@ -129,7 +139,21 @@ function adultCutoffBirthYear(onDate) {
 // 탈퇴 시 한 번에 파기할 수 있는 본인 게시물/대댓글 최대 개수 (요청 본문 보호용 상한).
 const MAX_DESTROY_PER_WITHDRAW = 500;
 // 무료체험: MY 페이지에서 신청한 회원은 신청 시점부터 168시간 동안 유료회원과 동일하게 이용할 수 있습니다.
+// 무료체험은 계정당 1회만 허용합니다(trial_started_at은 실제 신청 시점에 기록).
 const TRIAL_DURATION_MS = 168 * 60 * 60 * 1000;
+// 무료체험 반복 지급 방지(B안, 2026-12-24): 탈퇴·재가입 우회를 막기 위한 단기 해시 저장소 설정.
+// 이메일 HMAC 전용 pepper. 설정하면 그것을, 없으면 기존 서버 HMAC 비밀(DATA_ENCRYPTION_KEY)을 재사용합니다.
+// 운영에서는 DB 밖에 보관하는 별도 TRIAL_HASH_PEPPER 설정을 권장합니다.
+const TRIAL_HASH_PEPPER = String(process.env.TRIAL_HASH_PEPPER || "").trim() || null;
+// 해시 보관 기간(일). 기본 180일, 양의 정수만 허용하며 1..730 범위로 보정합니다.
+const TRIAL_HASH_RETENTION_DAYS = (() => {
+  const raw = String(process.env.TRIAL_HASH_RETENTION_DAYS || "").trim();
+  if (!/^\d+$/.test(raw)) return 180;
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n) || n <= 0) return 180;
+  return Math.min(Math.max(n, 1), 730);
+})();
+const TRIAL_HASH_RETENTION_MS = TRIAL_HASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const MEMBERSHIP_FREE = "free";
 const MEMBERSHIP_TRIAL = "trial";
 const MEMBERSHIP_PAID = "paid";
@@ -281,7 +305,7 @@ CREATE TABLE IF NOT EXISTS reports (
   id TEXT PRIMARY KEY,
   target_type TEXT NOT NULL,
   target_id TEXT NOT NULL,
-  reporter_id TEXT NOT NULL REFERENCES users(id),
+  reporter_id TEXT REFERENCES users(id),
   reason TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'received',
   created_at TEXT NOT NULL
@@ -348,6 +372,15 @@ CREATE TABLE IF NOT EXISTS agenda_proposals (
 );
 CREATE INDEX IF NOT EXISTS idx_agenda_proposals_status_created ON agenda_proposals(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_agenda_proposals_proposer_created ON agenda_proposals(proposer_id, created_at);
+
+-- 무료체험 반복 지급 방지(B안): 계정과 연결하지 않는 단기 이메일 해시 저장소.
+-- 평문 이메일·user_id 컬럼/FK를 두지 않으며, 보관 기간이 지나면 purgeExpiredTrialHashes가 삭제합니다.
+CREATE TABLE IF NOT EXISTS trial_redemption_hashes (
+  email_hmac TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trial_redemption_hashes_expires ON trial_redemption_hashes(expires_at);
 `);
 
 // 기존 DB 마이그레이션: 닉네임 정책 컬럼이 없으면 추가합니다. (신규 DB는 위 스키마에 이미 포함됨)
@@ -431,6 +464,54 @@ try {
 } catch (err) {
   console.warn(`trial_started_at 스키마 마이그레이션에 실패했습니다: ${err.message}`);
 }
+// 구 스키마의 reports.reporter_id NOT NULL을 nullable로 맞춥니다. (신고 이력이 있으면 탈퇴 시 익명화가 실패하던 문제)
+// SQLite는 컬럼 제약 변경을 지원하지 않으므로 테이블을 재생성해 옮깁니다. (신규 DB는 위 스키마가 이미 nullable)
+try {
+  const reportCol = db.prepare("PRAGMA table_info(reports)").all().find((c) => c.name === "reporter_id");
+  if (reportCol && reportCol.notnull) {
+    const reportCols = db.prepare("PRAGMA table_info(reports)").all().map((c) => c.name);
+    const reportColList = reportCols.join(", ");
+    // trial_started_at 마이그레이션과 같은 이유로 트랜잭션 밖에서 FK를 끄고, finally에서 복구합니다.
+    db.exec("PRAGMA legacy_alter_table = ON");
+    db.exec("PRAGMA foreign_keys = OFF");
+    db.exec("BEGIN");
+    try {
+      db.exec(`CREATE TABLE reports_new (
+        id TEXT PRIMARY KEY,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        reporter_id TEXT REFERENCES users(id),
+        reason TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'received',
+        created_at TEXT NOT NULL
+      )`);
+      db.exec(`INSERT INTO reports_new (${reportColList}) SELECT ${reportColList} FROM reports`);
+      db.exec("ALTER TABLE reports RENAME TO reports_old_notnull");
+      db.exec("ALTER TABLE reports_new RENAME TO reports");
+      db.exec("DROP TABLE reports_old_notnull");
+      db.exec("COMMIT");
+    } catch (err) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw err;
+    } finally {
+      try { db.exec("PRAGMA foreign_keys = ON"); } catch {}
+      try { db.exec("PRAGMA legacy_alter_table = OFF"); } catch {}
+    }
+  }
+} catch (err) {
+  console.warn(`reports.reporter_id 스키마 마이그레이션에 실패했습니다: ${err.message}`);
+}
+// 무료체험 1회 규칙: trial_started_at은 실제 신청 시점에만 기록합니다.
+// 과거 가입 시 자동 기록된 값 중, 체험을 한 번도 시작하지 않은 회원(무료 상태·신청 이력 없음)은 NULL로 되돌립니다.
+try {
+  db.prepare(
+    `UPDATE users SET trial_started_at = NULL
+     WHERE trial_started_at IS NOT NULL AND applied_at IS NULL AND trial_ends_at IS NULL
+       AND membership_status = 'free' AND withdrawn_at IS NULL`
+  ).run();
+} catch (err) {
+  console.warn(`trial_started_at 1회 규칙 마이그레이션에 실패했습니다: ${err.message}`);
+}
 // 모의 신청 멱등성 키 컬럼 마이그레이션 (기존 DB)
 // 주의: 구 DB에서는 컬럼이 없으므로, 인덱스는 컬럼 마이그레이션 이후에만 만들 수 있습니다.
 const existingApplicationColumns = new Set(
@@ -489,6 +570,12 @@ function encryptEmail(email) { return encryptField(email); }
 function encryptNickname(nickname) { return encryptField(nickname); }
 function emailHashOf(email) { return fieldHash(normalizeEmailValue(email)); }
 function nicknameHashOf(nickname) { return fieldHash(String(nickname)); }
+// 무료체험 반복 지급 방지용 단기 해시(B안): 계정과 연결하지 않는 일방향 HMAC-SHA256.
+// 전용 TRIAL_HASH_PEPPER가 있으면 그것을, 없으면 서버 HMAC 비밀(DATA_ENCRYPTION_KEY)을 사용합니다.
+function trialEmailHashOf(email) {
+  const key = TRIAL_HASH_PEPPER ? Buffer.from(TRIAL_HASH_PEPPER, "utf8") : DATA_ENCRYPTION_KEY;
+  return crypto.createHmac("sha256", key).update(`trial-redemption:${normalizeEmailValue(email)}`).digest("hex");
+}
 // 구 평문 저장분 호환: enc가 없으면 평문을 그대로 반환합니다(마이그레이션 전까지의 기존 계정).
 function readEmail(row) { if (!row) return null; return decryptField(row.email_enc) || row.email || null; }
 function readNickname(row) { if (!row) return null; return decryptField(row.nickname_enc) || row.nickname || null; }
@@ -618,6 +705,15 @@ const q = {
      WHERE id = ?`
   ),
   markApplied: db.prepare("UPDATE users SET applied_at = ?, trial_started_at = ?, trial_ends_at = ?, membership_status = ? WHERE id = ?"),
+  purgeExpiredTrialHashes: db.prepare("DELETE FROM trial_redemption_hashes WHERE expires_at <= ?"),
+  getTrialRedemptionHash: db.prepare(
+    "SELECT email_hmac, created_at, expires_at FROM trial_redemption_hashes WHERE email_hmac = ? AND expires_at > ?"
+  ),
+  upsertTrialRedemptionHash: db.prepare(
+    `INSERT INTO trial_redemption_hashes (email_hmac, created_at, expires_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(email_hmac) DO UPDATE SET created_at = excluded.created_at, expires_at = excluded.expires_at`
+  ),
   hidePost: db.prepare(
     "UPDATE posts SET hidden_at = COALESCE(hidden_at, ?), hidden_by = 'admin' WHERE id = ?"
   ),
@@ -636,6 +732,20 @@ const q = {
      VALUES (?, ?, ?, ?, ?)`
   ),
 };
+
+// 만료된 무료체험 해시 행을 정리합니다. (expires_at <= now)
+function purgeExpiredTrialHashes(nowIsoValue) {
+  const nowValue = nowIsoValue || nowIso();
+  try {
+    const result = q.purgeExpiredTrialHashes.run(nowValue);
+    return result.changes || 0;
+  } catch (err) {
+    console.warn(`만료된 무료체험 해시 정리에 실패했습니다: ${err.message}`);
+    return 0;
+  }
+}
+// 서버 기동 시 1회 만료 해시를 정리합니다.
+purgeExpiredTrialHashes(nowIso());
 
 // ---------------------------------------------------------------------------
 // 유틸리티
@@ -675,9 +785,10 @@ function logEvent(type, userId, detail) {
 
 function isMasterUser(row) {
   if (!row || !MASTER_EMAIL) return false;
+  // 가입 시 이메일 일치만으로 마스터가 되지 않도록, role='master'이면서 MASTER_EMAIL과 일치할 때만 인정합니다.
+  if (row.role !== "master") return false;
   const email = readEmail(row);
-  if (email && String(email).trim().toLowerCase() === MASTER_EMAIL) return true;
-  return row.role === "master" && !!MASTER_EMAIL;
+  return !!email && String(email).trim().toLowerCase() === MASTER_EMAIL;
 }
 
 function membershipOf(row) {
@@ -1276,7 +1387,8 @@ function handleRegister(req, res, body) {
     nontongConsent: nontongConsent ? 1 : 0,
     nontongConsentedAt: nontongConsent ? now : null,
     termsConsentedAt: now,
-    trialStartedAt: now,
+    // 무료체험 시작 시각은 실제 체험 신청(POST /api/applications) 시점에 기록합니다. (계정당 1회)
+    trialStartedAt: null,
     birthDate,
     createdAt: now,
   };
@@ -1297,7 +1409,7 @@ function handleRegister(req, res, body) {
       null,
       MEMBERSHIP_FREE,
       null,
-      MASTER_EMAIL && email === MASTER_EMAIL ? "master" : "user",
+      MASTER_EMAIL && email === MASTER_EMAIL && ALLOW_MASTER_SIGNUP ? "master" : "user",
       user.birthDate,
       user.createdAt
     );
@@ -1560,10 +1672,11 @@ async function handlePasswordResetRequest(req, res, body) {
   if (!isValidEmail(email)) {
     throw new HttpError(400, "이메일 형식으로 입력해 주세요.");
   }
+  // 계정 존재 여부를 노출하지 않도록, 존재하지 않거나 탈퇴한 계정도 같은 안내를 반환합니다.
+  const RESET_REQUEST_MESSAGE = "가입한 이메일이면 비밀번호 재설정 링크를 보냈습니다.";
   const user = q.userByEmail.get(emailHashOf(email), encryptEmail(email));
-  // 계정 존재 여부를 노출하지 않습니다. 존재하지 않거나 탈퇴한 계정도 같은 안내를 반환합니다.
   if (!user || user.withdrawn_at) {
-    sendJson(res, 200, { ok: true, message: "가입한 이메일이면 비밀번호 재설정 링크를 보냈습니다." });
+    sendJson(res, 200, { ok: true, message: RESET_REQUEST_MESSAGE });
     return;
   }
   const token = crypto.randomBytes(32).toString("base64url");
@@ -1580,24 +1693,36 @@ async function handlePasswordResetRequest(req, res, body) {
     try {
       mailSent = await sendPasswordResetEmail(email, resetUrl);
     } catch (err) {
+      // 오류 메시지에만 의존하고 이메일·토큰은 로그에 남기지 않습니다.
       try { console.warn(`[password-reset] SMTP 발송 실패: ${err.message}`); } catch {}
       mailSent = false;
     }
   }
   if (!mailSent) {
-    try { console.log(`[password-reset] ${email} ${resetPath} (expires ${expiresAt.toISOString()})`); } catch {}
+    if (DEV_ECHO_RESET_LINK) {
+      // 개발/테스트 전용 명시적 옵트인(비운영 한정): 로컬 확인용으로만 링크를 남깁니다.
+      try { console.log(`[password-reset] ${email} ${resetPath} (expires ${expiresAt.toISOString()})`); } catch {}
+    } else if (IS_PRODUCTION) {
+      // 운영에서는 최소한의 비밀값 없는 경고만 남깁니다(이메일·토큰·경로 없음).
+      try { console.warn("[password-reset] 재설정 메일을 발송하지 못했습니다. SMTP 설정을 확인해 주세요."); } catch {}
+    } else {
+      try { console.warn("[password-reset] 재설정 메일이 발송되지 않았습니다. 로컬에서 링크 확인이 필요하면 DEV_ECHO_RESET_LINK=true를 설정하세요."); } catch {}
+    }
   }
   logEvent("password_reset_requested", user.id, { mailSent });
-  sendJson(res, 200, {
-    ok: true,
-    message: mailSent
-      ? "가입한 이메일이면 비밀번호 재설정 링크를 보냈습니다. 30분 안에 링크를 열어 새 비밀번호를 설정해 주세요."
-      : "가입한 이메일이면 비밀번호 재설정 링크를 보냈습니다. 30분 안에 링크를 열어 새 비밀번호를 설정해 주세요.",
-    resetPath: mailSent ? undefined : resetPath,
-    expiresAt: expiresAt.toISOString(),
-    mailSent,
-    smtpConfigured: SMTP_CONFIGURED,
-  });
+  // 기본(그리고 항상 운영) 응답은 계정 존재 여부·메일 발송 여부를 드러내지 않는 공통 안내만 반환합니다.
+  if (DEV_ECHO_RESET_LINK) {
+    sendJson(res, 200, {
+      ok: true,
+      message: RESET_REQUEST_MESSAGE,
+      resetPath,
+      expiresAt: expiresAt.toISOString(),
+      mailSent,
+      smtpConfigured: SMTP_CONFIGURED,
+    });
+    return;
+  }
+  sendJson(res, 200, { ok: true, message: RESET_REQUEST_MESSAGE });
 }
 
 function handlePasswordResetConfirm(req, res, body) {
@@ -1955,6 +2080,18 @@ function handleCreateApplication(req, res, body) {
   checkApplicationRateLimit(ip, email);
 
   const now = nowIso();
+  // 무료체험은 계정당 1회만 허용합니다. 같은 Idempotency-Key 재전송은 위에서 멱등 재생으로 처리됩니다.
+  if (user.trial_started_at) {
+    throw new HttpError(409, "무료체험은 계정당 1회만 신청할 수 있습니다.");
+  }
+  // B안(2026-12-24): 탈퇴 후 같은 이메일로 재가입한 계정도 단기 해시 저장소로 무료체험 재지급을 막습니다.
+  // 해시 행은 계정(user_id)과 연결하지 않으며 보관 기간이 지나면 purgeExpiredTrialHashes가 삭제합니다.
+  purgeExpiredTrialHashes(now);
+  const trialHmac = email ? trialEmailHashOf(email) : null;
+  if (trialHmac && q.getTrialRedemptionHash.get(trialHmac, now)) {
+    throw new HttpError(409, "무료체험은 이미 이용하신 이력이 있어 다시 신청할 수 없습니다.");
+  }
+
   const trialEndsAt = new Date(Date.now() + TRIAL_DURATION_MS).toISOString();
   const application = { id: uid(), created_at: now };
   const encEmail = encryptEmail(email);
@@ -1976,6 +2113,11 @@ function handleCreateApplication(req, res, body) {
   }
   if (user) {
     q.markApplied.run(now, now, trialEndsAt, MEMBERSHIP_TRIAL, user.id);
+  }
+  // 무료체험 지급 성공 시 단기 해시만 남깁니다(평문 이메일·user_id 미저장).
+  if (trialHmac) {
+    const trialHashExpiresAt = new Date(Date.now() + TRIAL_HASH_RETENTION_MS).toISOString();
+    q.upsertTrialRedemptionHash.run(trialHmac, now, trialHashExpiresAt);
   }
   // 이벤트 로그에 이메일 원문을 넣지 않습니다 (CMP-R11: 중복 보관·노출 최소화).
   logEvent("application_received", user ? user.id : null, {
@@ -2359,6 +2501,17 @@ function handleWithdraw(req, res, body) {
       if (p.changes > 0) {
         destroyedPosts += 1;
         destroyedReplies += ownRepliesOfPost.changes;
+      }
+    }
+    // B안(2026-12-24): 무료체험 이력이 있는 계정은 이메일을 익명화하기 전에 단기 해시를 남깁니다.
+    // 이미 해시 행이 있으면 삭제하지 않고 보관 기간을 갱신하며, 계정과의 연결(user_id)은 두지 않습니다.
+    // (이 테이블 도입 전에 체험을 시작한 레거시 계정도 탈퇴 시점에 해시가 기록되어 재가입 우회를 막습니다.)
+    if (user.trial_started_at) {
+      const trialEmail = readEmail(user);
+      const trialHmac = trialEmail ? trialEmailHashOf(trialEmail) : null;
+      if (trialHmac) {
+        const trialHashExpiresAt = new Date(Date.now() + TRIAL_HASH_RETENTION_MS).toISOString();
+        q.upsertTrialRedemptionHash.run(trialHmac, now, trialHashExpiresAt);
       }
     }
     // 탈퇴 후 잔존 식별정보 익명화 (ADV-001-04): 신청 이메일·신고자 연결·닉네임 이력·이벤트의 옛 닉네임을 지웁니다.

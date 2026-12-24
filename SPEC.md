@@ -42,12 +42,14 @@
 
 좋아요·조회수·베스트 댓글·랭킹·뱃지, 랜덤 1:1 강제 미션, 시즌제, 다국어·모바일 앱·실시간 채팅, 복잡한 요금제·권한, 신고 수 공개, 경고/정지 자동 제재, 실제 PG 결제·카드정보 사전입력·일할 환불 계산, AI 사고분석 리포트, B2B 스폰서십, 오프라인 살롱, 굿즈/쿠폰.
 
-## 데이터 모델 (테이블 4개)
+## 데이터 모델 (테이블 11개)
 
 - users: id, email, nickname, auth_id, nontong_consent, nontong_consented_at, trial_started_at, applied_at
 - posts(사색): id, user_id, agenda_key(part1~part3 또는 승인된 제안 아젠다 키), body, hidden_at, hidden_by, created_at, updated_at
 - replies(대댓글): id, post_id, user_id, body, hidden_at, created_at
-- reports: id, target_type(post/reply), target_id, reporter_id, reason, status(received/hidden/dismissed), created_at
+- reports: id, target_type(post/reply), target_id, reporter_id(탈퇴 시 NULL), reason, status(received/hidden/dismissed), created_at
+- 운영 테이블(2026-12-24 코드 기준 추가): applications, sessions, events, nickname_history, password_resets, agenda_proposals
+- trial_redemption_hashes (무료체험 반복 지급 방지, 2026-12-24 추가): email_hmac(TEXT PK, 이메일 일방향 HMAC-SHA256), created_at, expires_at — 계정 미연결(`user_id` 없음), 기본 180일 후 자동 파기. 탈퇴 후 같은 이메일 재가입은 허용하되 무료체험 재지급만 차단(B안)
 
 베일 해제 여부는 본인 글이 해당 posts에 존재하는지로 판정. 논총 제외는 nontong_consent=false 글 필터. 아젠다는 테이블 없이 코드 상수(기본 3종 + 승인된 제안)로 관리하고, 각 아젠다는 7개 카테고리 중 하나를 가진다. 카테고리 정의는 AGENDA_CATEGORIES 상수이며 프론트 탭·제안 폼 선택지와 동일하다.
 

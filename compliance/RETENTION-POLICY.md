@@ -20,6 +20,7 @@
 | 사색·대댓글 본문 | `posts.body`, `replies.body` | 회원 유지 중 보존. 탈퇴 시 기본 익명 보존, 본인 선택 시 파기 (**구현됨**) | 회원 유지 중 보존. 탈퇴 시 기본 익명 보존, 본인 선택 시 파기 | 익명화(기본) / 파기(선택 시) | 탈퇴 시 |
 | 신고 기록 | `reports.reason, reporter_id, target_type/id, status` | 정의 없음. 상태 전이 코드 없음. 탈퇴 시 `reporter_id` NULL + `reason` 비움 (**구현됨**) | [제안] 처리 완료 후 3년 | hard delete. 탈퇴 시 `reporter_id` 익명화 선행 | 기간 만료 또는 분쟁 종결 확정 시 |
 | 모의 신청 | `applications.email, source, user_id` (+ `users.applied_at`) | 정의 없음. 탈퇴 시 이메일 익명화 + `user_id` NULL (**구현됨**). 멱등성은 소유자 스코프 적용됨 | [제안] 접수 후 1년 | hard delete (회원 탈퇴 시 신청 이메일 익명화) | 기간 만료 시 |
+| 무료체험 반복 이용 방지 해시 (2026-12-24 추가) | `trial_redemption_hashes.email_hmac, created_at, expires_at` (계정 미연결, `user_id` 없음) | 이메일 일방향 HMAC-SHA256 해시만 저장. 탈퇴·신청 시점 기준 **기본 180일(6개월)** 후 자동 파기 — `purgeExpiredTrialHashes`가 서버 기동 시·체험 신청 전에 `expires_at <= now` 행 삭제 (**구현됨**). 보관 기간 `TRIAL_HASH_RETENTION_DAYS`(1~730, 기본 180) | 동일: 기본 180일 후 자동 영구 파기. **외부 법률 검토 대기** | hard delete (`DELETE FROM trial_redemption_hashes WHERE expires_at <= ?`) | 기간 만료 시. 재가입 자체는 제한하지 않고 무료체험 재지급만 차단 |
 | 이벤트 로그 | `events.type, user_id, detail, created_at` | 정의 없음 (무기한). `application_received` detail에 이메일 없음 (**구현됨**). 탈퇴 시 `user_id` NULL + `detail` NULL (**구현됨**) | [제안] 1년. 이메일 포함 detail은 작성 시 마스킹하거나 동일 기간 내 파기 | hard delete. 탈퇴 시 `user_id` 익명화 또는 삭제 | 기간 만료 시 |
 | 닉네임 변경 이력 | `nickname_history` | 정의 없음 (운영자 전용 보관으로 결정됨). 탈퇴 시 행 삭제 (**구현됨**) | [제안] 회원 유지 중 + 탈퇴 후 1년 | hard delete | 탈퇴 시 삭제 / 기간 만료 시 |
 | 로그인 실패 기록 | 메모리 Map (`ip\|email` 키) | 최대 15분, DB 미저장, 재시작 시 소멸 [사실] | 현행 유지 (변경 제안 없음) | 자동 소멸 (파기 행위 없음) | 15분 경과·재시작 시 |
@@ -31,6 +32,7 @@
 2. 회원이 파기를 선택한 글·대댓글은 hard delete한다. 선택하지 않은 글·대댓글은 보존하되 작성자 표시는 「탈퇴한 회원」으로 익명화하고, 계정 연결(`user_id`→회원 식별 정보)을 끊는다.
 3. 계정 행(`users`)의 식별정보는 익명값으로 덮고, 전 세션(`sessions`)을 삭제하며, 신청 기록의 이메일·`user_id`, 신고 기록의 `reporter_id`·`reason`, 닉네임 이력, 이벤트 로그의 `user_id`·`detail`은 탈퇴 트랜잭션에서 익명화/삭제한다. (ADV-001-04 수정)
 4. 처리 결과는 이벤트 로그에 남기되, 개인정보 원문(이메일 등)을 포함하지 않는다. **[구현됨: `user_withdrawn` 이벤트는 파기 개수만 기록]**
+5. 무료체험 이력(`trial_started_at`)이 있는 계정이면 이메일을 익명화하기 전에 이메일 일방향 HMAC-SHA256 해시를 `trial_redemption_hashes`에 기록한다(계정 미연결, 기본 180일 후 자동 파기). 이미 있던 미만료 해시 행은 삭제하지 않는다. **재가입 자체는 허용하고 무료체험 재지급만 차단한다(2026-12-24 B안, 구현됨 — 외부 법률 검토 대기).**
 
 ## 4. 만료 세션 정리
 

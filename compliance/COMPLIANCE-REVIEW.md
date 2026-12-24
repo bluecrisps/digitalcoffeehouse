@@ -6,6 +6,8 @@
 - 방법: 코드 정독 + 정적 스캔(컬럼·핸들러·라우트·외부 URL·저장소 사용·연령 처리·정책 문서 존재 여부). **코드는 수정하지 않았다.** 법률 결론은 확정 단정이 아니라 리스크 관점이며, AI 추정과 미확인을 구분한다.
 - 상태 주의: 이 문서는 검토 완료(`COMPLETED`)이며 출시 승인(`APPROVED`)이 아니다.
 
+> **2026-12-24 현행화 메모 (법률 검토는 아직 대기):** 이 문서는 2026-12-10 코드 기준 검토다. 이후 코드에는 개인정보처리방침·이용약관 초안(`compliance/PRIVACY-POLICY-DRAFT.md`, `compliance/TERMS-DRAFT.md`), 회원 탈퇴(`POST /api/users/me/withdraw`)·닉네임 변경(`PATCH /api/users/me/nickname`)·논총 동의 철회(`PATCH /api/users/me/nontong-consent`) API, 자체 호스팅 폰트(`fonts/*.woff2`, 외부 Google Fonts 로딩 제거)가 코드에 반영되어 있다. 다만 초안에 대한 외부 법률전문가의 검토·확정은 아직 진행 전이므로, 아래 지적사항과 출시 전 필수 조치의 최종 해소 여부는 법률 검토 후 재판정해야 한다.
+
 ---
 
 ## 1. 요약 판정
