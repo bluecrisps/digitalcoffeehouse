@@ -141,6 +141,19 @@ const MAX_DESTROY_PER_WITHDRAW = 500;
 // 무료체험: MY 페이지에서 신청한 회원은 신청 시점부터 168시간 동안 유료회원과 동일하게 이용할 수 있습니다.
 // 무료체험은 계정당 1회만 허용합니다(trial_started_at은 실제 신청 시점에 기록).
 const TRIAL_DURATION_MS = 168 * 60 * 60 * 1000;
+// 무료체험 반복 지급 방지(B안, 2026-12-24): 탈퇴·재가입 우회를 막기 위한 단기 해시 저장소 설정.
+// 이메일 HMAC 전용 pepper. 설정하면 그것을, 없으면 기존 서버 HMAC 비밀(DATA_ENCRYPTION_KEY)을 재사용합니다.
+// 운영에서는 DB 밖에 보관하는 별도 TRIAL_HASH_PEPPER 설정을 권장합니다.
+const TRIAL_HASH_PEPPER = String(process.env.TRIAL_HASH_PEPPER || "").trim() || null;
+// 해시 보관 기간(일). 기본 180일, 양의 정수만 허용하며 1..730 범위로 보정합니다.
+const TRIAL_HASH_RETENTION_DAYS = (() => {
+  const raw = String(process.env.TRIAL_HASH_RETENTION_DAYS || "").trim();
+  if (!/^\d+$/.test(raw)) return 180;
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n) || n <= 0) return 180;
+  return Math.min(Math.max(n, 1), 730);
+})();
+const TRIAL_HASH_RETENTION_MS = TRIAL_HASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const MEMBERSHIP_FREE = "free";
 const MEMBERSHIP_TRIAL = "trial";
 const MEMBERSHIP_PAID = "paid";
@@ -359,6 +372,15 @@ CREATE TABLE IF NOT EXISTS agenda_proposals (
 );
 CREATE INDEX IF NOT EXISTS idx_agenda_proposals_status_created ON agenda_proposals(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_agenda_proposals_proposer_created ON agenda_proposals(proposer_id, created_at);
+
+-- 무료체험 반복 지급 방지(B안): 계정과 연결하지 않는 단기 이메일 해시 저장소.
+-- 평문 이메일·user_id 컬럼/FK를 두지 않으며, 보관 기간이 지나면 purgeExpiredTrialHashes가 삭제합니다.
+CREATE TABLE IF NOT EXISTS trial_redemption_hashes (
+  email_hmac TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trial_redemption_hashes_expires ON trial_redemption_hashes(expires_at);
 `);
 
 // 기존 DB 마이그레이션: 닉네임 정책 컬럼이 없으면 추가합니다. (신규 DB는 위 스키마에 이미 포함됨)
@@ -548,6 +570,12 @@ function encryptEmail(email) { return encryptField(email); }
 function encryptNickname(nickname) { return encryptField(nickname); }
 function emailHashOf(email) { return fieldHash(normalizeEmailValue(email)); }
 function nicknameHashOf(nickname) { return fieldHash(String(nickname)); }
+// 무료체험 반복 지급 방지용 단기 해시(B안): 계정과 연결하지 않는 일방향 HMAC-SHA256.
+// 전용 TRIAL_HASH_PEPPER가 있으면 그것을, 없으면 서버 HMAC 비밀(DATA_ENCRYPTION_KEY)을 사용합니다.
+function trialEmailHashOf(email) {
+  const key = TRIAL_HASH_PEPPER ? Buffer.from(TRIAL_HASH_PEPPER, "utf8") : DATA_ENCRYPTION_KEY;
+  return crypto.createHmac("sha256", key).update(`trial-redemption:${normalizeEmailValue(email)}`).digest("hex");
+}
 // 구 평문 저장분 호환: enc가 없으면 평문을 그대로 반환합니다(마이그레이션 전까지의 기존 계정).
 function readEmail(row) { if (!row) return null; return decryptField(row.email_enc) || row.email || null; }
 function readNickname(row) { if (!row) return null; return decryptField(row.nickname_enc) || row.nickname || null; }
@@ -677,6 +705,15 @@ const q = {
      WHERE id = ?`
   ),
   markApplied: db.prepare("UPDATE users SET applied_at = ?, trial_started_at = ?, trial_ends_at = ?, membership_status = ? WHERE id = ?"),
+  purgeExpiredTrialHashes: db.prepare("DELETE FROM trial_redemption_hashes WHERE expires_at <= ?"),
+  getTrialRedemptionHash: db.prepare(
+    "SELECT email_hmac, created_at, expires_at FROM trial_redemption_hashes WHERE email_hmac = ? AND expires_at > ?"
+  ),
+  upsertTrialRedemptionHash: db.prepare(
+    `INSERT INTO trial_redemption_hashes (email_hmac, created_at, expires_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(email_hmac) DO UPDATE SET created_at = excluded.created_at, expires_at = excluded.expires_at`
+  ),
   hidePost: db.prepare(
     "UPDATE posts SET hidden_at = COALESCE(hidden_at, ?), hidden_by = 'admin' WHERE id = ?"
   ),
@@ -695,6 +732,20 @@ const q = {
      VALUES (?, ?, ?, ?, ?)`
   ),
 };
+
+// 만료된 무료체험 해시 행을 정리합니다. (expires_at <= now)
+function purgeExpiredTrialHashes(nowIsoValue) {
+  const nowValue = nowIsoValue || nowIso();
+  try {
+    const result = q.purgeExpiredTrialHashes.run(nowValue);
+    return result.changes || 0;
+  } catch (err) {
+    console.warn(`만료된 무료체험 해시 정리에 실패했습니다: ${err.message}`);
+    return 0;
+  }
+}
+// 서버 기동 시 1회 만료 해시를 정리합니다.
+purgeExpiredTrialHashes(nowIso());
 
 // ---------------------------------------------------------------------------
 // 유틸리티
@@ -2028,12 +2079,19 @@ function handleCreateApplication(req, res, body) {
   const ip = req.socket.remoteAddress || "unknown";
   checkApplicationRateLimit(ip, email);
 
+  const now = nowIso();
   // 무료체험은 계정당 1회만 허용합니다. 같은 Idempotency-Key 재전송은 위에서 멱등 재생으로 처리됩니다.
   if (user.trial_started_at) {
     throw new HttpError(409, "무료체험은 계정당 1회만 신청할 수 있습니다.");
   }
+  // B안(2026-12-24): 탈퇴 후 같은 이메일로 재가입한 계정도 단기 해시 저장소로 무료체험 재지급을 막습니다.
+  // 해시 행은 계정(user_id)과 연결하지 않으며 보관 기간이 지나면 purgeExpiredTrialHashes가 삭제합니다.
+  purgeExpiredTrialHashes(now);
+  const trialHmac = email ? trialEmailHashOf(email) : null;
+  if (trialHmac && q.getTrialRedemptionHash.get(trialHmac, now)) {
+    throw new HttpError(409, "무료체험은 이미 이용하신 이력이 있어 다시 신청할 수 없습니다.");
+  }
 
-  const now = nowIso();
   const trialEndsAt = new Date(Date.now() + TRIAL_DURATION_MS).toISOString();
   const application = { id: uid(), created_at: now };
   const encEmail = encryptEmail(email);
@@ -2055,6 +2113,11 @@ function handleCreateApplication(req, res, body) {
   }
   if (user) {
     q.markApplied.run(now, now, trialEndsAt, MEMBERSHIP_TRIAL, user.id);
+  }
+  // 무료체험 지급 성공 시 단기 해시만 남깁니다(평문 이메일·user_id 미저장).
+  if (trialHmac) {
+    const trialHashExpiresAt = new Date(Date.now() + TRIAL_HASH_RETENTION_MS).toISOString();
+    q.upsertTrialRedemptionHash.run(trialHmac, now, trialHashExpiresAt);
   }
   // 이벤트 로그에 이메일 원문을 넣지 않습니다 (CMP-R11: 중복 보관·노출 최소화).
   logEvent("application_received", user ? user.id : null, {
@@ -2438,6 +2501,17 @@ function handleWithdraw(req, res, body) {
       if (p.changes > 0) {
         destroyedPosts += 1;
         destroyedReplies += ownRepliesOfPost.changes;
+      }
+    }
+    // B안(2026-12-24): 무료체험 이력이 있는 계정은 이메일을 익명화하기 전에 단기 해시를 남깁니다.
+    // 이미 해시 행이 있으면 삭제하지 않고 보관 기간을 갱신하며, 계정과의 연결(user_id)은 두지 않습니다.
+    // (이 테이블 도입 전에 체험을 시작한 레거시 계정도 탈퇴 시점에 해시가 기록되어 재가입 우회를 막습니다.)
+    if (user.trial_started_at) {
+      const trialEmail = readEmail(user);
+      const trialHmac = trialEmail ? trialEmailHashOf(trialEmail) : null;
+      if (trialHmac) {
+        const trialHashExpiresAt = new Date(Date.now() + TRIAL_HASH_RETENTION_MS).toISOString();
+        q.upsertTrialRedemptionHash.run(trialHmac, now, trialHashExpiresAt);
       }
     }
     // 탈퇴 후 잔존 식별정보 익명화 (ADV-001-04): 신청 이메일·신고자 연결·닉네임 이력·이벤트의 옛 닉네임을 지웁니다.

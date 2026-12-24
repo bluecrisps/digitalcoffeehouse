@@ -1529,6 +1529,149 @@ async function main() {
     await devEcho.stop();
   }
 
+  // --- PR #1 B안 회귀: 무료체험 단기 해시 저장소(trial_redemption_hashes) ---
+  {
+    const { DatabaseSync } = await import("node:sqlite");
+    const trialHash = await startExtraServer("trialhash", {
+      TRIAL_HASH_PEPPER: "smoke-trial-pepper-20261224",
+    });
+
+    // 1) 무료체험 시작 → 탈퇴(200) → 같은 이메일 재가입(201, 허용) → 무료체험 재신청(409, 해시로 차단)
+    const trialEmail = `trialhash-${Date.now()}@example.com`;
+    const trialPassword = "trialhash-password-12";
+    const first = new Client(trialHash.base);
+    const firstReg = await first.post("/api/auth/register", {
+      email: trialEmail,
+      password: trialPassword,
+      nickname: "체험해시 테스터",
+      termsConsent: true,
+      birthDate: "1991-01-01",
+    });
+    const firstTrial = await first.post("/api/applications", { source: "smoke-trial-hash" });
+    const firstWithdraw = await first.post("/api/users/me/withdraw", { password: trialPassword });
+    const again = new Client(trialHash.base);
+    const againReg = await again.post("/api/auth/register", {
+      email: trialEmail,
+      password: trialPassword,
+      nickname: "체험해시 재가입",
+      termsConsent: true,
+      birthDate: "1991-01-01",
+    });
+    const reTrial = await again.post("/api/applications", { source: "smoke-trial-hash-re" });
+    check(
+      "trial hash (B): withdraw -> same email re-register allowed, free trial re-grant blocked 409 by unlinked hash",
+      trialHash.healthy &&
+        firstReg.status === 201 &&
+        firstTrial.status === 201 &&
+        firstWithdraw.status === 200 &&
+        againReg.status === 201 &&
+        reTrial.status === 409 &&
+        reTrial.json?.error === "무료체험은 이미 이용하신 이력이 있어 다시 신청할 수 없습니다.",
+      `firstReg=${firstReg.status} firstTrial=${firstTrial.status} withdraw=${firstWithdraw.status} againReg=${againReg.status} reTrial=${reTrial.status}/${reTrial.json?.error}`
+    );
+
+    // 2) 해시 테이블에는 평문 이메일·user_id 컬럼/FK가 없어야 합니다.
+    const dbCheck = new DatabaseSync(trialHash.dbPath);
+    dbCheck.exec("PRAGMA busy_timeout = 5000;");
+    const hashCols = dbCheck
+      .prepare("PRAGMA table_info(trial_redemption_hashes)")
+      .all()
+      .map((c) => c.name);
+    const hashRows = dbCheck.prepare("SELECT * FROM trial_redemption_hashes").all();
+    const hashRow = hashRows[0];
+    const hashDump = JSON.stringify(hashRows);
+    const retentionDays = hashRow
+      ? Math.round(
+          (new Date(hashRow.expires_at).getTime() - new Date(hashRow.created_at).getTime()) /
+            86400000
+        )
+      : -1;
+    check(
+      "trial hash (B): trial_redemption_hashes has only email_hmac/created_at/expires_at, no plaintext email, no user_id",
+      hashCols.join(",") === "email_hmac,created_at,expires_at" &&
+        hashRows.length === 1 &&
+        /^[0-9a-f]{64}$/.test(hashRow?.email_hmac || "") &&
+        !hashDump.includes(trialEmail) &&
+        !hashDump.includes(trialEmail.split("@")[0]) &&
+        !hashCols.includes("user_id") &&
+        retentionDays === 180,
+      `cols=${hashCols.join(",")} rows=${hashRows.length} retentionDays=${retentionDays} dump=${hashDump.slice(0, 200)}`
+    );
+
+    // 3) expires_at이 과거인 해시는 purge로 삭제되고, 그 뒤에는 무료체험 신청이 다시 성공해야 합니다.
+    const staleHmac = "f".repeat(64);
+    dbCheck.prepare("UPDATE trial_redemption_hashes SET expires_at = ?").run("2000-01-01T00:00:00.000Z");
+    dbCheck
+      .prepare(
+        "INSERT INTO trial_redemption_hashes (email_hmac, created_at, expires_at) VALUES (?, ?, ?)"
+      )
+      .run(staleHmac, "2000-01-01T00:00:00.000Z", "2000-01-01T00:00:00.000Z");
+    dbCheck.close();
+
+    const afterExpiryTrial = await again.post("/api/applications", { source: "smoke-trial-hash-expired" });
+    const dbAfter = new DatabaseSync(trialHash.dbPath);
+    dbAfter.exec("PRAGMA busy_timeout = 5000;");
+    const staleLeft = dbAfter
+      .prepare("SELECT COUNT(*) AS c FROM trial_redemption_hashes WHERE email_hmac = ?")
+      .get(staleHmac).c;
+    const renewedRow = dbAfter
+      .prepare("SELECT * FROM trial_redemption_hashes WHERE email_hmac = ?")
+      .get(hashRow?.email_hmac || "");
+    dbAfter.close();
+    check(
+      "trial hash (B): expired hash rows are purged and a new free trial request succeeds again",
+      afterExpiryTrial.status === 201 &&
+        afterExpiryTrial.json?.user?.membershipStatus === "trial" &&
+        staleLeft === 0 &&
+        renewedRow &&
+        new Date(renewedRow.expires_at).getTime() > Date.now(),
+      `status=${afterExpiryTrial.status} membership=${afterExpiryTrial.json?.user?.membershipStatus} staleLeft=${staleLeft} renewedExpires=${renewedRow?.expires_at}`
+    );
+
+    // 4) 레거시 계정(해시 테이블 도입 전에 trial_started_at만 기록된 계정)도 탈퇴 시 해시가 남아 재가입 체험을 막습니다.
+    const legacyEmail = `trialhash-legacy-${Date.now()}@example.com`;
+    const legacyUser = new Client(trialHash.base);
+    const legacyReg = await legacyUser.post("/api/auth/register", {
+      email: legacyEmail,
+      password: trialPassword,
+      nickname: "체험해시 레거시",
+      termsConsent: true,
+      birthDate: "1991-01-01",
+    });
+    const legacyDb = new DatabaseSync(trialHash.dbPath);
+    legacyDb.exec("PRAGMA busy_timeout = 5000;");
+    legacyDb
+      .prepare("UPDATE users SET trial_started_at = ?, applied_at = ? WHERE withdrawn_at IS NULL AND trial_started_at IS NULL")
+      .run("2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z");
+    legacyDb.close();
+    const legacyWithdraw = await legacyUser.post("/api/users/me/withdraw", { password: trialPassword });
+    const legacyAgain = new Client(trialHash.base);
+    const legacyAgainReg = await legacyAgain.post("/api/auth/register", {
+      email: legacyEmail,
+      password: trialPassword,
+      nickname: "체험해시 레거시 재가입",
+      termsConsent: true,
+      birthDate: "1991-01-01",
+    });
+    const legacyReTrial = await legacyAgain.post("/api/applications", { source: "smoke-trial-hash-legacy" });
+    const legacyCheck = new DatabaseSync(trialHash.dbPath);
+    legacyCheck.exec("PRAGMA busy_timeout = 5000;");
+    const legacyHashCount = legacyCheck.prepare("SELECT COUNT(*) AS c FROM trial_redemption_hashes").get().c;
+    legacyCheck.close();
+    check(
+      "trial hash (B): legacy trial_started_at account gets a hash on withdrawal and re-register trial is blocked",
+      legacyReg.status === 201 &&
+        legacyWithdraw.status === 200 &&
+        legacyAgainReg.status === 201 &&
+        legacyReTrial.status === 409 &&
+        legacyReTrial.json?.error === "무료체험은 이미 이용하신 이력이 있어 다시 신청할 수 없습니다." &&
+        legacyHashCount === 2,
+      `reg=${legacyReg.status} withdraw=${legacyWithdraw.status} againReg=${legacyAgainReg.status} reTrial=${legacyReTrial.status}/${legacyReTrial.json?.error} hashes=${legacyHashCount}`
+    );
+
+    await trialHash.stop();
+  }
+
 }
 
 async function cleanup() {
