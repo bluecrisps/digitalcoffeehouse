@@ -1,4 +1,4 @@
-# 디지털 커피하우스 MVP 스펙 (v2 기준 확정)
+# 디지털 커피하우스 MVP 스펙 (v2 기준 확정, 2026-12-24 개정)
 
 출처: 노션 "디지털 커피하우스 플랫폼 프로젝트 v1, v2" (notion_extracted.md) + MVP 제품·스펙 담당 초안.
 
@@ -12,17 +12,24 @@
 
 아젠다 목록(미가입자: 제목·발제질문만, 본문 차단+후킹 안내) → 회원가입/로그인(약관 동의와 논총 2차활용 별도 동의 분리) → 아젠다 진입(베일 상태, 서버가 본문·개수·통계 미반환) → 내 사색 10자 이상 제출 → 서버가 아젠다별 해제 기록 → 전체 공론장 열람 → 선택적 대댓글·신고 → 모의 결제/신청 폼
 
-아젠다 3파트 (노션 원안 발제 질문):
-- Part 1 투표 무용론과 피로감 — "내가 한 표를 행사해 봤자 세상이 바뀌지 않는다"는 생각에 얼마나 공감하시나요? (정치적 냉소, 각자도생)
-- Part 2 성과 사회와 프레카리아트 — 현대 사회에서 나의 자존감은 '성과'와 어떻게 연결되어 있으며, 왜 우리는 연대하지 못할까요? (한병철, 자존감, 무한 경쟁)
-- Part 3 공론장의 복원과 훈련 — 사견과 감정이 난무하는 인터넷 시대에, 우리는 어떻게 공적인 대화를 나누는 법을 되살릴 수 있을까요? (커피하우스, 공적 대화)
+아젠다와 카테고리 (2026-12-16 사용자 요청으로 언론사식 7개 카테고리 체계 확정):
+
+카테고리 7종: 정치(politics) · 사회(society) · 경제(economy) · 문화(culture) · 기술(tech) · 환경(environment) · 일상 논쟁(daily)
+- 랜딩 카테고리 탭에서는 '일상 논쟁'을 첫 번째로 노출합니다.
+
+기본 아젠다 3종 (노션 원안 발제 질문, 각각 카테고리 1개에 연결):
+- part1 투표 무용론과 피로감 — "내가 한 표를 행사해 봤자 세상이 바뀌지 않는다"는 생각에 얼마나 공감하시나요? (category: politics, 성인 전용)
+- part2 성과 사회와 프레카리아트 — 현대 사회에서 나의 자존감은 '성과'와 어떻게 연결되어 있으며, 왜 우리는 연대하지 못할까요? (category: society)
+- part3 공론장의 복원과 훈련 — 사견과 감정이 난무하는 인터넷 시대에, 우리는 어떻게 공적인 대화를 나누는 법을 되살릴 수 있을까요? (category: society)
+
+아젠다는 회원 제안(agenda_proposals) → 마스터 승인으로 추가되며, 추가 아젠다도 7개 카테고리 중 하나에 속합니다.
 
 베일은 코드 구조로 강제한다: `getAgendaView(user, agenda)`가 본인 사색 존재 여부를 먼저 검사하고, 없으면 발제질문만 반환하고 글 목록 쿼리 자체를 실행하지 않는다.
 
 ## Must (9개)
 
 - M1 회원가입/로그인 1방식 + 논총 2차활용 별도 동의 체크
-- M2 아젠다 3파트 목록·진입, 미가입자 본문 차단+후킹 안내
+- M2 아젠다(7개 카테고리) 목록·진입, 미가입자 본문 차단+후킹 안내
 - M3 Blind Veil 서버 게이트: 해제 전 본문·개수·통계·작성자 미반환
 - M4 내 사색 10자 이상 제출(아젠다당 1개), 해제 상태 판정
 - M5 해제 후 공론장 열람(작성순, 숨김 글 제외)
@@ -38,11 +45,11 @@
 ## 데이터 모델 (테이블 4개)
 
 - users: id, email, nickname, auth_id, nontong_consent, nontong_consented_at, trial_started_at, applied_at
-- posts(사색): id, user_id, agenda_key(part1/part2/part3), body, hidden_at, hidden_by, created_at, updated_at
+- posts(사색): id, user_id, agenda_key(part1~part3 또는 승인된 제안 아젠다 키), body, hidden_at, hidden_by, created_at, updated_at
 - replies(대댓글): id, post_id, user_id, body, hidden_at, created_at
 - reports: id, target_type(post/reply), target_id, reporter_id, reason, status(received/hidden/dismissed), created_at
 
-베일 해제 여부는 본인 글이 해당 posts에 존재하는지로 판정. 논총 제외는 nontong_consent=false 글 필터. 아젠다는 테이블 없이 코드 상수 3개.
+베일 해제 여부는 본인 글이 해당 posts에 존재하는지로 판정. 논총 제외는 nontong_consent=false 글 필터. 아젠다는 테이블 없이 코드 상수(기본 3종 + 승인된 제안)로 관리하고, 각 아젠다는 7개 카테고리 중 하나를 가진다. 카테고리 정의는 AGENDA_CATEGORIES 상수이며 프론트 탭·제안 폼 선택지와 동일하다.
 
 ## 수용 기준 핵심
 
