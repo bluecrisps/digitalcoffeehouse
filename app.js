@@ -1525,6 +1525,7 @@ function bindAuth() {
         birthDate = birthYear + "-" + String(Number(birthMonth)).padStart(2, "0") + "-" + String(Number(birthDay)).padStart(2, "0");
       }
       var terms = $("#signup-terms").checked;
+      var privacy = $("#signup-privacy").checked;
       var nontong = $("#signup-nontong").checked;
       var error = $("#signup-error");
       var submitBtn = signupForm.querySelector('button[type="submit"]');
@@ -1534,7 +1535,7 @@ function bindAuth() {
         setAuthMessage("");
       }
 
-      // 화면 입력 순서대로 오류를 알려 줍니다: 닉네임 -> 이메일 -> 비밀번호 -> 생년월일 -> 필수 약관.
+      // 화면 입력 순서대로 오류를 알려 줍니다: 닉네임 -> 이메일 -> 비밀번호 -> 생년월일 -> 필수 약관 -> 필수 개인정보 동의.
       // 닉네임 길이는 입력 즉시 표시되므로 제출 시에는 서버와 같은 최종 닉네임으로 한 번 더 확인합니다.
       if (!nickname) return fail("닉네임을 입력해 주세요.");
       if (nickname.length < 2) return fail("닉네임은 최소 2자 이상 입력해 주세요.");
@@ -1543,6 +1544,7 @@ function bindAuth() {
       if (password.length < 6) return fail("비밀번호는 6자 이상으로 입력해 주세요.");
       if (!birthYear || !birthMonth || !birthDay) return fail("생년월일을 연·월·일로 빠짐없이 입력해 주세요. 만 14세 생일부터 가입할 수 있습니다.");
       if (!terms) return fail("(필수) 이용약관에 동의해야 가입할 수 있습니다.");
+      if (!privacy) return fail("(필수) 개인정보 수집·이용에 동의해야 가입할 수 있습니다.");
       if (error) error.textContent = "";
       setBusy(submitBtn, true);
 
@@ -1554,6 +1556,7 @@ function bindAuth() {
           nickname: nickname,
           birthDate: birthDate,
           termsConsent: true,
+          privacyConsent: true,
           nontongConsent: !!nontong
         }
       })

@@ -262,6 +262,7 @@ CREATE TABLE IF NOT EXISTS users (
   nontong_consent INTEGER NOT NULL DEFAULT 0,
   nontong_consented_at TEXT,
   terms_consented_at TEXT,
+  privacy_consented_at TEXT,
   trial_started_at TEXT,
   trial_ends_at TEXT,
   membership_status TEXT NOT NULL DEFAULT 'free',
@@ -398,6 +399,10 @@ if (!existingUserColumns.has("nickname_change_count")) {
 if (!existingUserColumns.has("birth_date")) {
   db.exec("ALTER TABLE users ADD COLUMN birth_date TEXT");
 }
+// 개인정보 수집·이용 동의 시각 (2026-12-31, PR #3). 기존 DB는 컬럼만 추가하고 과거 가입자 값은 NULL로 둡니다.
+if (!existingUserColumns.has("privacy_consented_at")) {
+  db.exec("ALTER TABLE users ADD COLUMN privacy_consented_at TEXT");
+}
 if (!existingUserColumns.has("withdrawn_at")) {
   db.exec("ALTER TABLE users ADD COLUMN withdrawn_at TEXT");
 }
@@ -436,6 +441,7 @@ try {
         nontong_consent INTEGER NOT NULL DEFAULT 0,
         nontong_consented_at TEXT,
         terms_consented_at TEXT,
+        privacy_consented_at TEXT,
         trial_started_at TEXT,
         trial_ends_at TEXT,
         membership_status TEXT NOT NULL DEFAULT 'free',
@@ -629,8 +635,8 @@ const q = {
   ),
   insertUser: db.prepare(
     `INSERT INTO users (id, email, email_enc, email_hash, nickname, nickname_enc, nickname_hash, password_hash, nontong_consent,
-       nontong_consented_at, terms_consented_at, trial_started_at, trial_ends_at, membership_status, paid_until, role, birth_date, applied_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`
+       nontong_consented_at, terms_consented_at, privacy_consented_at, trial_started_at, trial_ends_at, membership_status, paid_until, role, birth_date, applied_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`
   ),
   countUsers: db.prepare("SELECT COUNT(*) AS c FROM users"),
   insertPost: db.prepare(
@@ -1287,6 +1293,7 @@ function seedDatabaseIfEmpty() {
         user.nontong,
         user.nontong ? at(0) : null,
         at(0),
+        at(0),
         null,
         null,
         MEMBERSHIP_FREE,
@@ -1340,6 +1347,10 @@ function handleRegister(req, res, body) {
   if (body.termsConsent !== true) {
     throw new HttpError(400, "필수 약관 동의가 필요합니다.");
   }
+  // 개인정보 수집·이용 동의도 필수입니다(초안 처리방침 기준, 2026-12-31 PR #3). 약관 동의와 별도 체크박스로 받습니다.
+  if (body.privacyConsent !== true) {
+    throw new HttpError(400, "개인정보 수집·이용 동의가 필요합니다.");
+  }
   // 생년월일은 필수입니다. 만 14세가 되는 생일부터 가입할 수 있습니다(만 나이 기준, 2026-12-11 PM 확정).
   // 누락/null/빈 문자열은 400, 형식 오류는 400, 연령 미달은 403으로 구분합니다. (ADV-001-03)
   const rawBirthDate =
@@ -1387,6 +1398,7 @@ function handleRegister(req, res, body) {
     nontongConsent: nontongConsent ? 1 : 0,
     nontongConsentedAt: nontongConsent ? now : null,
     termsConsentedAt: now,
+    privacyConsentedAt: now,
     // 무료체험 시작 시각은 실제 체험 신청(POST /api/applications) 시점에 기록합니다. (계정당 1회)
     trialStartedAt: null,
     birthDate,
@@ -1405,6 +1417,7 @@ function handleRegister(req, res, body) {
       user.nontongConsent,
       user.nontongConsentedAt,
       user.termsConsentedAt,
+      user.privacyConsentedAt,
       user.trialStartedAt,
       null,
       MEMBERSHIP_FREE,
@@ -2787,7 +2800,193 @@ async function handleApi(req, res, pathname) {
 // ---------------------------------------------------------------------------
 // 정적 파일: 허용 목록만 프로젝트 루트에서 서빙합니다.
 // SPEC.md, server/, docs-source/ 등 내부 파일은 웹으로 노출하지 않습니다.
+// 단, 초안 법률 문서(/terms, /privacy)는 공개용 초안(compliance/public/*-draft.md)을 읽어
+// "초안 · 정식 공개 전 법률 검토 대기" 배지를 단 HTML로 렌더링해 제공합니다.
+// (공개용 초안은 내부 경로·감사 ID·작업 표기를 뺀 문서이며, 검색 노출을 막기 위해 noindex를 붙입니다.
+//  확정본이 생기면 이 경로를 확정본으로 교체합니다. 확정된 법률 문서처럼 표시하지 않습니다.)
 // ---------------------------------------------------------------------------
+const LEGAL_DOCS = {
+  "/terms": { file: "compliance/public/terms-draft.md", title: "이용약관 (초안)" },
+  "/terms.html": { file: "compliance/public/terms-draft.md", title: "이용약관 (초안)" },
+  "/privacy": { file: "compliance/public/privacy-draft.md", title: "개인정보처리방침 (초안)" },
+  "/privacy.html": { file: "compliance/public/privacy-draft.md", title: "개인정보처리방침 (초안)" },
+};
+const LEGAL_DOC_DRAFT_BANNER = "초안 · 정식 공개 전 법률 검토 대기";
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderInlineMarkdown(text) {
+  return escapeHtml(text)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+}
+
+function splitMarkdownRow(row) {
+  return row
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((cell) => cell.trim());
+}
+
+function isMarkdownTableDivider(line) {
+  if (!line || line.indexOf("|") === -1) return false;
+  const cells = splitMarkdownRow(line);
+  return cells.length > 0 && cells.every((cell) => /^:?-{2,}:?$/.test(cell));
+}
+
+// compliance/*-DRAFT.md 에 쓰인 범위(제목·인용·표·목록·굵게·인라인 코드·구분선)만 지원하는 최소 변환기입니다.
+function markdownToHtml(markdown) {
+  const lines = String(markdown).replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+    const heading = line.match(/^(#{1,6})\s+(.+)$/);
+    if (heading) {
+      const level = heading[1].length;
+      out.push(`<h${level}>${renderInlineMarkdown(heading[2].trim())}</h${level}>`);
+      i += 1;
+      continue;
+    }
+    if (/^\s*-{3,}\s*$/.test(line)) {
+      out.push("<hr>");
+      i += 1;
+      continue;
+    }
+    if (/^\s*>\s?/.test(line)) {
+      const quoteLines = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quoteLines.push(renderInlineMarkdown(lines[i].replace(/^\s*>\s?/, "")));
+        i += 1;
+      }
+      out.push(`<blockquote><p>${quoteLines.join("<br>")}</p></blockquote>`);
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && isMarkdownTableDivider(lines[i + 1])) {
+      const headers = splitMarkdownRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        rows.push(splitMarkdownRow(lines[i]));
+        i += 1;
+      }
+      const headHtml = headers
+        .map((cell) => `<th scope="col">${renderInlineMarkdown(cell)}</th>`)
+        .join("");
+      const bodyHtml = rows
+        .map(
+          (cells) =>
+            `<tr>${headers
+              .map((_, idx) => `<td>${renderInlineMarkdown(cells[idx] || "")}</td>`)
+              .join("")}</tr>`
+        )
+        .join("");
+      out.push(
+        `<div class="legal-doc__table-wrap"><table class="legal-doc__table"><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`
+      );
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*[-*]\s+/, ""))}</li>`);
+        i += 1;
+      }
+      out.push(`<ul>${items.join("")}</ul>`);
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
+        i += 1;
+      }
+      out.push(`<ol>${items.join("")}</ol>`);
+      continue;
+    }
+    const paragraph = [line.trim()];
+    i += 1;
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^(#{1,6})\s+/.test(lines[i]) &&
+      !/^\s*-{3,}\s*$/.test(lines[i]) &&
+      !/^\s*>\s?/.test(lines[i]) &&
+      !/^\s*[-*]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !(lines[i].includes("|") && i + 1 < lines.length && isMarkdownTableDivider(lines[i + 1]))
+    ) {
+      paragraph.push(lines[i].trim());
+      i += 1;
+    }
+    out.push(`<p>${renderInlineMarkdown(paragraph.join(" "))}</p>`);
+  }
+  return out.join("\n");
+}
+
+function renderLegalDocPage(doc) {
+  const markdown = fs.readFileSync(path.join(PROJECT_ROOT, doc.file), "utf8");
+  return `<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>${escapeHtml(doc.title)} | 디지털 커피하우스</title>
+<link rel="stylesheet" href="/styles.css?v=20261231">
+</head>
+<body class="legal-doc">
+<main class="legal-doc__sheet">
+  <p class="legal-doc__back"><a class="btn btn--ghost btn--small" href="/">← 디지털 커피하우스로 돌아가기</a></p>
+  <p class="legal-doc__banner" role="note"><strong>${LEGAL_DOC_DRAFT_BANNER}</strong><br>이 문서는 법률 검토 전 초안이며 법적 확정본이 아닙니다. 정식 공개 전 외부 법률 검토를 거쳐 확정됩니다.</p>
+  <article class="legal-doc__body">
+${markdownToHtml(markdown)}
+  </article>
+</main>
+</body>
+</html>
+`;
+}
+
+function handleLegalDocStatic(req, res, doc) {
+  const method = req.method || "GET";
+  if (method !== "GET" && method !== "HEAD") {
+    res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Method Not Allowed");
+    return;
+  }
+  let html;
+  try {
+    html = renderLegalDocPage(doc);
+  } catch {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Not Found");
+    return;
+  }
+  const data = Buffer.from(html, "utf8");
+  res.writeHead(200, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Length": data.length,
+    "Cache-Control": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+    "X-Robots-Tag": "noindex, nofollow",
+  });
+  if (method === "HEAD") res.end();
+  else res.end(data);
+}
+
 const STATIC_FILES = {
   "/": "index.html",
   "/index.html": "index.html",
@@ -2864,6 +3063,11 @@ function handleStatic(req, res, pathname) {
   const method = req.method || "GET";
   if (pathname.startsWith("/fonts/")) {
     handleFontStatic(req, res, pathname);
+    return;
+  }
+  const legalDoc = LEGAL_DOCS[pathname];
+  if (legalDoc) {
+    handleLegalDocStatic(req, res, legalDoc);
     return;
   }
   const filename = STATIC_FILES[pathname];

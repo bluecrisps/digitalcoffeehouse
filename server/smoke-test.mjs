@@ -290,6 +290,7 @@ async function main() {
       password: "password12",
       nickname: "시험",
       termsConsent: true,
+      privacyConsent: true,
       nontongConsent: false,
     });
     check(
@@ -309,6 +310,7 @@ async function main() {
       password,
       nickname: "스모크 테스터",
       termsConsent: true,
+      privacyConsent: true,
       nontongConsent: false,
       birthDate: "1990-01-15",
     });
@@ -326,6 +328,143 @@ async function main() {
         (r.headers.get("set-cookie") || "").includes("coffeehouse_session=") &&
         (r.headers.get("set-cookie") || "").includes("HttpOnly"),
       `status=${r.status} body=${r.text.slice(0, 300)} set-cookie=${r.headers.get("set-cookie")}`
+    );
+  }
+
+  // --- 약관·개인정보 동의 분리 강제 (PR #3) ---
+  {
+    const noPrivacy = await guest.post("/api/auth/register", {
+      email: `no-privacy-${Date.now()}@example.com`,
+      password: "privacy-password-12",
+      nickname: "동의없음테스터",
+      termsConsent: true,
+      nontongConsent: false,
+      birthDate: "1990-01-15",
+    });
+    check(
+      "register rejects missing privacyConsent (400)",
+      noPrivacy.status === 400 && noPrivacy.json?.error === "개인정보 수집·이용 동의가 필요합니다.",
+      `status=${noPrivacy.status} body=${noPrivacy.text.slice(0, 300)}`
+    );
+
+    const falsePrivacy = await guest.post("/api/auth/register", {
+      email: `false-privacy-${Date.now()}@example.com`,
+      password: "privacy-password-12",
+      nickname: "동의거부테스터",
+      termsConsent: true,
+      privacyConsent: false,
+      nontongConsent: false,
+      birthDate: "1990-01-15",
+    });
+    check(
+      "register rejects privacyConsent=false (400)",
+      falsePrivacy.status === 400 && falsePrivacy.json?.error === "개인정보 수집·이용 동의가 필요합니다.",
+      `status=${falsePrivacy.status} body=${falsePrivacy.text.slice(0, 300)}`
+    );
+
+    const { DatabaseSync } = await import("node:sqlite");
+    const consentDb = new DatabaseSync(dbPath);
+    consentDb.exec("PRAGMA busy_timeout = 5000;");
+    const consentRow = consentDb
+      .prepare("SELECT terms_consented_at, privacy_consented_at FROM users WHERE id = ?")
+      .get(registeredUser.id);
+    consentDb.close();
+    check(
+      "register with termsConsent + privacyConsent persists privacy_consented_at",
+      !!consentRow &&
+        typeof consentRow.terms_consented_at === "string" &&
+        consentRow.terms_consented_at.length > 0 &&
+        typeof consentRow.privacy_consented_at === "string" &&
+        consentRow.privacy_consented_at.length > 0,
+      `row=${JSON.stringify(consentRow)}`
+    );
+  }
+
+  // --- 약관·개인정보 처리방침 초안 페이지 (PR #3) ---
+  {
+    const terms = await guest.get("/terms");
+    const privacy = await guest.get("/privacy");
+    const termsAlias = await guest.get("/terms.html");
+    const privacyAlias = await guest.get("/privacy.html");
+    const draftNotice = "초안 · 정식 공개 전 법률 검토 대기";
+    check(
+      "draft legal pages: /terms and /privacy return 200 HTML with 초안 notice",
+      terms.status === 200 &&
+        (terms.headers.get("content-type") || "").includes("text/html") &&
+        terms.text.includes(draftNotice) &&
+        terms.text.includes("이용약관") &&
+        privacy.status === 200 &&
+        (privacy.headers.get("content-type") || "").includes("text/html") &&
+        privacy.text.includes(draftNotice) &&
+        privacy.text.includes("개인정보처리방침"),
+      `terms=${terms.status} privacy=${privacy.status}`
+    );
+    check(
+      "draft legal pages: .html aliases also return 200 with 초안 notice",
+      termsAlias.status === 200 &&
+        termsAlias.text.includes(draftNotice) &&
+        privacyAlias.status === 200 &&
+        privacyAlias.text.includes(draftNotice),
+      `terms.html=${termsAlias.status} privacy.html=${privacyAlias.status}`
+    );
+    check(
+      "draft legal pages: markdown is rendered to HTML (headings, privacy table)",
+      terms.text.includes("<h1>") &&
+        terms.text.includes("<h2>제1조 (목적)</h2>") &&
+        !terms.text.includes("## 제1조") &&
+        privacy.text.includes("<h2>1. 개인정보처리자 및 문의처</h2>") &&
+        privacy.text.includes("<table") &&
+        !privacy.text.includes("## 1. 개인정보처리자"),
+      `terms=${terms.text.slice(0, 200)}`
+    );
+    // noindex: meta 태그 + X-Robots-Tag 응답 헤더 (검색엔진 노출 차단)
+    const hasRobotsMeta = (res) =>
+      /<meta\s+name="robots"\s+content="noindex\s*,\s*nofollow"\s*\/?>/i.test(res.text);
+    const hasRobotsHeader = (res) =>
+      /noindex\s*,\s*nofollow/i.test(res.headers.get("x-robots-tag") || "");
+    check(
+      "draft legal pages: /terms and /privacy include noindex (meta tag + X-Robots-Tag header)",
+      hasRobotsMeta(terms) &&
+        hasRobotsHeader(terms) &&
+        hasRobotsMeta(privacy) &&
+        hasRobotsHeader(privacy),
+      `terms meta=${hasRobotsMeta(terms)} header=${terms.headers.get("x-robots-tag")} / privacy meta=${hasRobotsMeta(privacy)} header=${privacy.headers.get("x-robots-tag")}`
+    );
+    check(
+      "draft legal pages: .html aliases also include noindex (meta tag + X-Robots-Tag header)",
+      hasRobotsMeta(termsAlias) &&
+        hasRobotsHeader(termsAlias) &&
+        hasRobotsMeta(privacyAlias) &&
+        hasRobotsHeader(privacyAlias),
+      `terms.html meta=${hasRobotsMeta(termsAlias)} header=${termsAlias.headers.get("x-robots-tag")} / privacy.html meta=${hasRobotsMeta(privacyAlias)} header=${privacyAlias.headers.get("x-robots-tag")}`
+    );
+    // 내부 문자열(경로·감사 ID·작업 표기)이 공개 페이지에 새지 않았는지 확인
+    const internalLeakStrings = [
+      "CMP-",
+      "COMPLIANCE-REVIEW",
+      "RETENTION-POLICY",
+      "LEGAL-REVIEW-QUESTIONS",
+      "coffeehouse.db",
+      "server.js",
+      "[사실]",
+      "[미확인]",
+    ];
+    const findLeaks = (res) => internalLeakStrings.filter((needle) => res.text.includes(needle));
+    const termsLeaks = findLeaks(terms);
+    const privacyLeaks = findLeaks(privacy);
+    check(
+      "draft legal pages: /terms and /privacy contain no leaked internal strings",
+      termsLeaks.length === 0 && privacyLeaks.length === 0,
+      `terms=[${termsLeaks.join(", ")}] privacy=[${privacyLeaks.join(", ")}]`
+    );
+    const aliasLeaks = [
+      ...findLeaks(termsAlias).map((s) => `terms.html:${s}`),
+      ...findLeaks(privacyAlias).map((s) => `privacy.html:${s}`),
+    ];
+    check(
+      "draft legal pages: .html aliases contain no leaked internal strings",
+      aliasLeaks.length === 0,
+      aliasLeaks.join(", ")
     );
   }
 
@@ -445,6 +584,7 @@ async function main() {
       password: "stranger-password-12",
       nickname: "낯선 방문자",
       termsConsent: true,
+      privacyConsent: true,
       nontongConsent: false,
       birthDate: "1995-03-03",
     });
@@ -562,6 +702,16 @@ async function main() {
         pkg.status === 404,
       `home=${home.status} spec=${spec.status} server=${serverFile.status} pkg=${pkg.status}`
     );
+    const cssVersioned = await staticClient.get("/styles.css?v=20261231");
+    const jsVersioned = await staticClient.get("/app.js?v=20261231");
+    check(
+      "static index references cache-busted assets (?v=20261231) and they are served",
+      (home.text || "").includes("styles.css?v=20261231") &&
+        (home.text || "").includes("app.js?v=20261231") &&
+        cssVersioned.status === 200 &&
+        jsVersioned.status === 200,
+      `css=${cssVersioned.status} js=${jsVersioned.status}`
+    );
   }
 
   // --- 관리자 숨김: 잘못된 토큰 거부, 맞는 토큰으로 숨김 후 목록에서 제외 ---
@@ -599,6 +749,7 @@ async function main() {
       password: "young-password-12",
       nickname: "어린 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: `${youngYear}-01-01`,
     });
     const badDate = await guest.post("/api/auth/register", {
@@ -606,6 +757,7 @@ async function main() {
       password: "baddate-password-12",
       nickname: "날짜 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "2020-02-30",
     });
     check(
@@ -624,6 +776,7 @@ async function main() {
       password: "teen-password-12",
       nickname: "십대 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: `${teenYear}-06-15`,
     });
     const part1Try = await teen.post("/api/agendas/part1/reflections", {
@@ -653,6 +806,7 @@ async function main() {
       password: "adultedge-password-12",
       nickname: "경계 성인 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: `${cutoffYear}-12-31`,
     });
     const adultTry = await adultEdge.post("/api/agendas/part1/reflections", {
@@ -666,6 +820,7 @@ async function main() {
       password: "minoredge-password-12",
       nickname: "경계 미성년 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: `${cutoffYear + 1}-01-01`,
     });
     const minorTry = await minorEdge.post("/api/agendas/part1/reflections", {
@@ -692,6 +847,7 @@ async function main() {
       password: "fourteen-password-12",
       nickname: "만14세 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: `${y}-${mm}-${dd}`,
     });
     const tomorrow = new Date(now.getFullYear() - 14, now.getMonth(), now.getDate() + 1);
@@ -703,6 +859,7 @@ async function main() {
       password: "early14-password-12",
       nickname: "가입 하루 빠른 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: `${by}-${bm}-${bd}`,
     });
     check(
@@ -734,6 +891,7 @@ async function main() {
       password: "idem-password-12",
       nickname: "멱등 테스터 일",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1990-03-03",
     });
     const key = `smoke-idem-${Date.now()}`;
@@ -745,6 +903,7 @@ async function main() {
       password: "idemother-password-12",
       nickname: "멱등 테스터 이",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1990-04-04",
     });
     const other = await otherOwner.post("/api/applications", { source: "smoke-idempotency-other", idempotencyKey: key });
@@ -773,6 +932,7 @@ async function main() {
       password: "ratelimit-password-12",
       nickname: "제한 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1990-06-06",
     });
     let lastStatus = null;
@@ -797,6 +957,7 @@ async function main() {
       password: "replier-password-12",
       nickname: "대댓글 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1988-08-08",
     });
     await replier.post("/api/agendas/part2/reflections", {
@@ -832,6 +993,7 @@ async function main() {
       password: "leaver-password-12",
       nickname: "탈퇴 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1992-12-24",
     });
     await leaver.post("/api/agendas/part2/reflections", {
@@ -856,6 +1018,7 @@ async function main() {
       password: "viewer-password-12",
       nickname: "열람 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1990-05-05",
     });
     await viewer.post("/api/agendas/part2/reflections", {
@@ -885,6 +1048,7 @@ async function main() {
       password: "consent-password-12",
       nickname: "동의 테스터",
       termsConsent: true,
+      privacyConsent: true,
       nontongConsent: true,
       birthDate: "1996-02-02",
     });
@@ -908,12 +1072,14 @@ async function main() {
       password: "nobirth-password-12",
       nickname: "생일 없는 테스터",
       termsConsent: true,
+      privacyConsent: true,
     });
     const nullBirth = await guest.post("/api/auth/register", {
       email: `nullbirth-${Date.now()}@example.com`,
       password: "nullbirth-password-12",
       nickname: "널 생일 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: null,
     });
     const emptyBirth = await guest.post("/api/auth/register", {
@@ -921,6 +1087,7 @@ async function main() {
       password: "emptybirth-password-12",
       nickname: "빈 생일 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "  ",
     });
     check(
@@ -938,6 +1105,7 @@ async function main() {
       password: "advminor-password-12",
       nickname: "안내 미성년 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: `${new Date().getFullYear() - 16}-04-04`,
     });
     const detail = await minor.get("/api/agendas/part1");
@@ -959,6 +1127,7 @@ async function main() {
       password: "leaver2-password-12",
       nickname: "두번째 탈퇴 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1991-09-09",
     });
     await secondLeaver.post("/api/agendas/part2/reflections", {
@@ -984,6 +1153,7 @@ async function main() {
       password: "advhost-password-12",
       nickname: "파기 대상 글 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1987-07-07",
     });
     await author.post("/api/agendas/part2/reflections", {
@@ -995,6 +1165,7 @@ async function main() {
       password: "advguest-password-12",
       nickname: "보존 대댓글 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1989-10-10",
     });
     await guestReply.post("/api/agendas/part2/reflections", {
@@ -1021,6 +1192,7 @@ async function main() {
       password: "advattacker-password-12",
       nickname: "파기 시도 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1985-05-15",
     });
     await attacker.post("/api/agendas/part2/reflections", {
@@ -1050,6 +1222,7 @@ async function main() {
       password: "six123",
       nickname: "가",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "2000-01-01",
     });
     const shortPw = await guest.post("/api/auth/register", {
@@ -1057,6 +1230,7 @@ async function main() {
       password: "12345",
       nickname: "짧은비번",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "2000-01-01",
     });
     const sixPw = new Client(baseUrl);
@@ -1065,6 +1239,7 @@ async function main() {
       password: "123456",
       nickname: "여섯자리",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "2000-01-01",
     });
     check(
@@ -1082,6 +1257,7 @@ async function main() {
       password: "probe-12",
       nickname: "중복조회대상",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1999-09-09",
     });
     const taken = await guest.post("/api/auth/nickname/check", { nickname: "중복조회대상" });
@@ -1103,6 +1279,7 @@ async function main() {
       password: "correct-12",
       nickname: "잠금 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1998-08-08",
     });
     await lockUser.post("/api/auth/logout", {});
@@ -1127,6 +1304,7 @@ async function main() {
       password: "master-12",
       nickname: "마스터 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1990-01-01",
     });
     const target = new Client(baseUrl);
@@ -1135,6 +1313,7 @@ async function main() {
       password: "target-old-12",
       nickname: "마스터대상 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1995-05-05",
     });
     const members = await master.get("/api/master/members");
@@ -1186,6 +1365,7 @@ async function main() {
       password: "oldpass-12",
       nickname: "재설정 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1993-03-03",
     });
     const req = await guest.post("/api/auth/password-reset/request", { email: resetEmail });
@@ -1246,6 +1426,7 @@ async function main() {
       password: "mycomments-12",
       nickname: "내댓글 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1994-04-04",
     });
     await mine.post("/api/agendas/part2/reflections", {
@@ -1278,6 +1459,7 @@ async function main() {
       password: "legacy-12",
       nickname: "기존계정 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1990-01-01",
     });
     const { DatabaseSync } = await import("node:sqlite");
@@ -1305,6 +1487,7 @@ async function main() {
       password: "proposer-12",
       nickname: "제안 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1997-07-07",
     });
     const created = await proposer.post("/api/users/me/agenda-proposals", {
@@ -1320,6 +1503,7 @@ async function main() {
       password: "master2-12",
       nickname: "마스터2 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1990-01-01",
     });
     // MASTER_EMAIL은 첫 마스터와 다르므로 403이어야 합니다. 승인 권한은 기존 마스터 흐름을 재사용해 확인합니다.
@@ -1346,6 +1530,7 @@ async function main() {
       password: "reportleaver-12",
       nickname: "신고탈퇴 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1991-06-06",
     });
     const reportUserId = reportReg.json?.user?.id;
@@ -1369,6 +1554,7 @@ async function main() {
       password: "reportleaver-new-12",
       nickname: "신고탈퇴 재가입",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1991-06-06",
     });
     const rawDbReport = new DatabaseSync(dbPath);
@@ -1444,6 +1630,7 @@ async function main() {
       password: "master-prod-12",
       nickname: "운영 마스터 후보",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1990-01-01",
     });
     const prodMasterMembers = await prodMaster.get("/api/master/members");
@@ -1462,6 +1649,7 @@ async function main() {
       password: "prodreset-12",
       nickname: "운영 재설정 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1992-02-02",
     });
     const prodResetGuest = new Client(extra.base);
@@ -1512,6 +1700,7 @@ async function main() {
       password: "devecho-12",
       nickname: "개발 에코 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1993-03-03",
     });
     const devGuest = new Client(devEcho.base);
@@ -1545,6 +1734,7 @@ async function main() {
       password: trialPassword,
       nickname: "체험해시 테스터",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1991-01-01",
     });
     const firstTrial = await first.post("/api/applications", { source: "smoke-trial-hash" });
@@ -1555,6 +1745,7 @@ async function main() {
       password: trialPassword,
       nickname: "체험해시 재가입",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1991-01-01",
     });
     const reTrial = await again.post("/api/applications", { source: "smoke-trial-hash-re" });
@@ -1636,6 +1827,7 @@ async function main() {
       password: trialPassword,
       nickname: "체험해시 레거시",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1991-01-01",
     });
     const legacyDb = new DatabaseSync(trialHash.dbPath);
@@ -1651,6 +1843,7 @@ async function main() {
       password: trialPassword,
       nickname: "체험해시 레거시 재가입",
       termsConsent: true,
+      privacyConsent: true,
       birthDate: "1991-01-01",
     });
     const legacyReTrial = await legacyAgain.post("/api/applications", { source: "smoke-trial-hash-legacy" });
