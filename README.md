@@ -105,9 +105,10 @@ npm test
 
 ### 초안 법률 문서 페이지
 
-- `GET /terms`, `GET /terms.html` → `compliance/TERMS-DRAFT.md`(이용약관 초안)를 읽기용 HTML로 렌더링합니다.
-- `GET /privacy`, `GET /privacy.html` → `compliance/PRIVACY-POLICY-DRAFT.md`(개인정보처리방침 초안)를 읽기용 HTML로 렌더링합니다.
-- 두 페이지 모두 상단에 **"초안 · 정식 공개 전 법률 검토 대기"** 배지를 표시합니다. 확정본이 아니며, 가입 화면의 `(초안 보기)` 링크가 이 경로를 엽니다.
+- `GET /terms`, `GET /terms.html` → `compliance/public/terms-draft.md`(공개용 이용약관 초안)를 읽기용 HTML로 렌더링합니다.
+- `GET /privacy`, `GET /privacy.html` → `compliance/public/privacy-draft.md`(공개용 개인정보처리방침 초안)를 읽기용 HTML로 렌더링합니다.
+- 공개용 초안은 내부 경로·감사 ID·작업 표기를 뺀 문서이며, 원본 내부 초안(`compliance/TERMS-DRAFT.md`·`compliance/PRIVACY-POLICY-DRAFT.md`)은 그대로 보존합니다.
+- 두 페이지 모두 상단에 **"초안 · 정식 공개 전 법률 검토 대기"** 배지를 표시하고, 검색엔진 노출을 막기 위해 `<meta name="robots" content="noindex, nofollow">`와 `X-Robots-Tag: noindex, nofollow` 응답 헤더를 붙입니다. 확정본이 아니며, 가입 화면의 `(초안 보기)` 링크가 이 경로를 엽니다.
 
 ### 마스터 역할과 관리자 숨김의 구분
 

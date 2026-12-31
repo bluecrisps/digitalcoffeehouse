@@ -417,6 +417,55 @@ async function main() {
         !privacy.text.includes("## 1. 개인정보처리자"),
       `terms=${terms.text.slice(0, 200)}`
     );
+    // noindex: meta 태그 + X-Robots-Tag 응답 헤더 (검색엔진 노출 차단)
+    const hasRobotsMeta = (res) =>
+      /<meta\s+name="robots"\s+content="noindex\s*,\s*nofollow"\s*\/?>/i.test(res.text);
+    const hasRobotsHeader = (res) =>
+      /noindex\s*,\s*nofollow/i.test(res.headers.get("x-robots-tag") || "");
+    check(
+      "draft legal pages: /terms and /privacy include noindex (meta tag + X-Robots-Tag header)",
+      hasRobotsMeta(terms) &&
+        hasRobotsHeader(terms) &&
+        hasRobotsMeta(privacy) &&
+        hasRobotsHeader(privacy),
+      `terms meta=${hasRobotsMeta(terms)} header=${terms.headers.get("x-robots-tag")} / privacy meta=${hasRobotsMeta(privacy)} header=${privacy.headers.get("x-robots-tag")}`
+    );
+    check(
+      "draft legal pages: .html aliases also include noindex (meta tag + X-Robots-Tag header)",
+      hasRobotsMeta(termsAlias) &&
+        hasRobotsHeader(termsAlias) &&
+        hasRobotsMeta(privacyAlias) &&
+        hasRobotsHeader(privacyAlias),
+      `terms.html meta=${hasRobotsMeta(termsAlias)} header=${termsAlias.headers.get("x-robots-tag")} / privacy.html meta=${hasRobotsMeta(privacyAlias)} header=${privacyAlias.headers.get("x-robots-tag")}`
+    );
+    // 내부 문자열(경로·감사 ID·작업 표기)이 공개 페이지에 새지 않았는지 확인
+    const internalLeakStrings = [
+      "CMP-",
+      "COMPLIANCE-REVIEW",
+      "RETENTION-POLICY",
+      "LEGAL-REVIEW-QUESTIONS",
+      "coffeehouse.db",
+      "server.js",
+      "[사실]",
+      "[미확인]",
+    ];
+    const findLeaks = (res) => internalLeakStrings.filter((needle) => res.text.includes(needle));
+    const termsLeaks = findLeaks(terms);
+    const privacyLeaks = findLeaks(privacy);
+    check(
+      "draft legal pages: /terms and /privacy contain no leaked internal strings",
+      termsLeaks.length === 0 && privacyLeaks.length === 0,
+      `terms=[${termsLeaks.join(", ")}] privacy=[${privacyLeaks.join(", ")}]`
+    );
+    const aliasLeaks = [
+      ...findLeaks(termsAlias).map((s) => `terms.html:${s}`),
+      ...findLeaks(privacyAlias).map((s) => `privacy.html:${s}`),
+    ];
+    check(
+      "draft legal pages: .html aliases contain no leaked internal strings",
+      aliasLeaks.length === 0,
+      aliasLeaks.join(", ")
+    );
   }
 
   // --- 로그인 후 베일: 사색 미제출 시 posts 필드 없음 ---
@@ -652,6 +701,16 @@ async function main() {
         serverFile.status === 404 &&
         pkg.status === 404,
       `home=${home.status} spec=${spec.status} server=${serverFile.status} pkg=${pkg.status}`
+    );
+    const cssVersioned = await staticClient.get("/styles.css?v=20261231");
+    const jsVersioned = await staticClient.get("/app.js?v=20261231");
+    check(
+      "static index references cache-busted assets (?v=20261231) and they are served",
+      (home.text || "").includes("styles.css?v=20261231") &&
+        (home.text || "").includes("app.js?v=20261231") &&
+        cssVersioned.status === 200 &&
+        jsVersioned.status === 200,
+      `css=${cssVersioned.status} js=${jsVersioned.status}`
     );
   }
 

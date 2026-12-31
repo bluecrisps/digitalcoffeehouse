@@ -2800,15 +2800,16 @@ async function handleApi(req, res, pathname) {
 // ---------------------------------------------------------------------------
 // 정적 파일: 허용 목록만 프로젝트 루트에서 서빙합니다.
 // SPEC.md, server/, docs-source/ 등 내부 파일은 웹으로 노출하지 않습니다.
-// 단, 초안 법률 문서(/terms, /privacy)는 compliance/*-DRAFT.md 를 읽어
+// 단, 초안 법률 문서(/terms, /privacy)는 공개용 초안(compliance/public/*-draft.md)을 읽어
 // "초안 · 정식 공개 전 법률 검토 대기" 배지를 단 HTML로 렌더링해 제공합니다.
-// (확정본이 생기면 이 경로를 확정본으로 교체합니다. 확정된 법률 문서처럼 표시하지 않습니다.)
+// (공개용 초안은 내부 경로·감사 ID·작업 표기를 뺀 문서이며, 검색 노출을 막기 위해 noindex를 붙입니다.
+//  확정본이 생기면 이 경로를 확정본으로 교체합니다. 확정된 법률 문서처럼 표시하지 않습니다.)
 // ---------------------------------------------------------------------------
 const LEGAL_DOCS = {
-  "/terms": { file: "compliance/TERMS-DRAFT.md", title: "이용약관 (초안)" },
-  "/terms.html": { file: "compliance/TERMS-DRAFT.md", title: "이용약관 (초안)" },
-  "/privacy": { file: "compliance/PRIVACY-POLICY-DRAFT.md", title: "개인정보처리방침 (초안)" },
-  "/privacy.html": { file: "compliance/PRIVACY-POLICY-DRAFT.md", title: "개인정보처리방침 (초안)" },
+  "/terms": { file: "compliance/public/terms-draft.md", title: "이용약관 (초안)" },
+  "/terms.html": { file: "compliance/public/terms-draft.md", title: "이용약관 (초안)" },
+  "/privacy": { file: "compliance/public/privacy-draft.md", title: "개인정보처리방침 (초안)" },
+  "/privacy.html": { file: "compliance/public/privacy-draft.md", title: "개인정보처리방침 (초안)" },
 };
 const LEGAL_DOC_DRAFT_BANNER = "초안 · 정식 공개 전 법률 검토 대기";
 
@@ -2942,8 +2943,9 @@ function renderLegalDocPage(doc) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
 <title>${escapeHtml(doc.title)} | 디지털 커피하우스</title>
-<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/styles.css?v=20261231">
 </head>
 <body class="legal-doc">
 <main class="legal-doc__sheet">
@@ -2979,6 +2981,7 @@ function handleLegalDocStatic(req, res, doc) {
     "Content-Length": data.length,
     "Cache-Control": "no-cache",
     "X-Content-Type-Options": "nosniff",
+    "X-Robots-Tag": "noindex, nofollow",
   });
   if (method === "HEAD") res.end();
   else res.end(data);
