@@ -35,9 +35,22 @@ npm test
 | --- | --- | --- |
 | `HOST` | `127.0.0.1` | 서버가 바인딩할 주소 |
 | `PORT` | `3000` | 서버 포트 |
-| `DATABASE_PATH` | `server/data/coffeehouse.db` | 데이터베이스 파일 경로(프로젝트 루트 기준 상대경로 또는 절대경로) |
+| `DATABASE_PATH` | `server/data/coffeehouse.db` | 데이터베이스 파일 경로(프로젝트 루트 기준 상대경로 또는 절대경로, `:memory:` 지원). 우선순위 `DATABASE_PATH`(1순위) → `DB_PATH`(2순위) → 기본값. |
+| `DATA_ENCRYPTION_KEY` | 미설정 | 이메일·닉네임 암호화(AES-256-GCM)와 해시(HMAC-SHA256)에 쓰는 32바이트 키(hex 64자 또는 base64 32바이트). **운영에서는 고정된 값을 환경변수로 주입하는 것을 강력히 권장**합니다. 미설정 시 로컬 개발용으로 DB 옆 `coffeehouse.db.encryption-key` 파일의 키를 읽거나 새로 만듭니다. 이 키를 잃으면 암호화된 이메일·닉네임을 복호화할 수 없습니다. |
 | `ADMIN_TOKEN` | 미설정 | 운영자 숨김 API용 토큰. 미설정 시 숨김 API는 `503`을 반환합니다. 강한 무작위 값을 사용하고 클라이언트 코드나 문서에 노출하지 마세요. |
 | `COOKIE_SECURE` | 미설정 | `true`일 때만 세션 쿠키에 Secure 속성을 붙입니다. HTTPS 배포 시 반드시 `true`로 설정하세요. 로컬 HTTP 개발 시 미설정(기본값)으로 둡니다. |
+| `MASTER_EMAIL` | 미설정 | 마스터 계정 이메일(소문자 정규화). 미설정 시 마스터 기능이 꺼집니다. 마스터는 로그인 세션으로 인증합니다. |
+| `ALLOW_MASTER_SIGNUP` | 미설정(`false`) | `true`이고 `MASTER_EMAIL`과 같은 이메일로 가입할 때만 가입 시 `role='master'`를 부여합니다. 마스터 계정을 만든 뒤에는 끄세요. |
+| `SMTP_HOST` / `SMTP_FROM` | 미설정 | 둘 다 있을 때만 비밀번호 재설정 메일을 실제로 발송합니다. 없으면 발송하지 않고 계정 존재 여부와 무관한 공통 안내만 반환합니다. |
+| `SMTP_PORT` | `587` | SMTP 포트 |
+| `SMTP_SECURE` | 미설정(`false`) | `true`이거나 포트가 `465`이면 TLS로 바로 연결합니다. 아니고 서버가 STARTTLS를 지원하면 STARTTLS로 업그레이드합니다. |
+| `SMTP_USER` / `SMTP_PASS` | 미설정 | SMTP 인증 정보 |
+| `MAIL_FROM_NAME` | `디지털 커피하우스` | 발신자 표시 이름 |
+| `PUBLIC_BASE_URL` | 미설정 | 비밀번호 재설정 링크 앞에 붙일 공개 주소. 미설정 시 `/reset-password?token=...` 상대 경로를 사용합니다. |
+| `TRIAL_HASH_PEPPER` | 미설정 | 무료체험 반복 지급 방지용 이메일 HMAC 전용 pepper. 미설정 시 `DATA_ENCRYPTION_KEY`를 재사용합니다. 운영에서는 DB와 별도 보관을 권장합니다. |
+| `TRIAL_HASH_RETENTION_DAYS` | `180` | 무료체험 해시(`trial_redemption_hashes`) 보관 기간(일). 1~730 범위로 보정합니다. |
+| `NODE_ENV` | 미설정 | `production`이면 개발용 재설정 링크 에코(`DEV_ECHO_RESET_LINK`)를 항상 끕니다. |
+| `DEV_ECHO_RESET_LINK` | 미설정(`false`) | 개발/테스트 전용. `true`이고 `NODE_ENV`가 `production`이 아니면 비밀번호 재설정 링크를 응답과 서버 로그에서 확인할 수 있습니다. 운영에서는 켜지 마세요. |
 
 ## 핵심 규칙
 
@@ -62,22 +75,44 @@ npm test
 | 메서드 | 경로 | 설명 |
 | --- | --- | --- |
 | GET | `/api/health` | 서버 상태 확인 |
-| POST | `/api/auth/register` | 회원가입. 필수 약관 동의와 논총 2차활용 별도 동의를 분리합니다. 생년월일(`birthDate`, YYYY-MM-DD)은 필수이며, 만 14세가 되는 생일부터 가입을 허용합니다(누락 400, 그 전날까지 403). |
-| POST | `/api/auth/login` | 로그인. HttpOnly 세션 쿠키를 발급합니다. |
+| POST | `/api/auth/register` | 회원가입. 필수 약관 동의와 논총 2차활용 별도 동의를 분리합니다. 생년월일(`birthDate`, YYYY-MM-DD)은 필수이며, 만 14세가 되는 생일부터 가입을 허용합니다(누락 400, 그 전날까지 403). `MASTER_EMAIL`·`ALLOW_MASTER_SIGNUP` 조건을 만족하면 `role='master'`로 가입합니다. |
+| POST | `/api/auth/login` | 로그인. HttpOnly 세션 쿠키를 발급합니다. 같은 IP·이메일로 5회 실패하면 3시간 동안 잠깁니다(429). |
 | POST | `/api/auth/logout` | 로그아웃 |
 | GET | `/api/auth/me` | 현재 로그인 사용자 확인 |
+| POST | `/api/auth/nickname/check` | 닉네임 중복 조회 |
+| POST | `/api/auth/password-reset/request` | 비밀번호 재설정 링크 요청. 계정 존재 여부와 무관한 공통 안내를 반환합니다. |
+| POST | `/api/auth/password-reset/confirm` | 재설정 토큰으로 새 비밀번호 설정. 해당 계정의 기존 세션을 모두 해제합니다. |
+| GET | `/api/master/members` | 마스터 전용 회원 목록(이메일·닉네임 포함) |
+| PATCH | `/api/master/members/:userId/membership` | 마스터 전용 멤버십 상태·기간 조정 |
+| POST | `/api/master/members/:userId/reset-password` | 마스터 전용 회원 비밀번호 리셋(마스터·탈퇴 계정 제외, 기존 세션 해제) |
+| GET | `/api/master/agenda-proposals` | 마스터 전용 어젠다 제안 목록 |
+| POST | `/api/master/agenda-proposals/:proposalId/review` | 마스터 전용 어젠다 제안 승인/거절 |
 | PATCH | `/api/users/me/nickname` | 닉네임 변경. 가입 후 7일 이내 1회 즉시 변경, 이후 마지막 변경 기준 30일 쿨다운. |
+| PATCH | `/api/users/me/birth-date` | 생년월일이 없는 기존 계정의 1회 생년월일 입력(만 14세 이상). 이미 있으면 변경할 수 없습니다. |
 | PATCH | `/api/users/me/nontong-consent` | 논총 2차활용 동의 철회/재동의(`{nontongConsent: boolean}`). |
 | GET | `/api/users/me/posts` | 탈퇴 전 본인 사색·대댓글 목록. |
+| GET | `/api/users/me/commented-agendas` | 본인이 대댓글을 단 아젠다 목록. |
+| GET/POST | `/api/users/me/agenda-proposals` | 내 어젠다 제안 목록 조회 / 어젠다 제안(로그인 회원, 마스터 승인 시 게시). |
 | POST | `/api/users/me/withdraw` | 회원 탈퇴. 비밀번호 확인 후 선택한 본인 글은 파기하고(타인 대댓글은 보존), 나머지는 익명(`탈퇴한 회원`)으로 보존합니다. 신청·신고·닉네임 이력·이벤트의 식별정보도 함께 익명화합니다. |
-| GET | `/api/agendas` | 아젠다 3파트 목록(제목·발제질문·`minAge`·`restriction`·`adultEligibleBirthYear`). |
+| GET | `/api/agendas` | 아젠다 목록(제목·발제질문·`minAge`·`restriction`·`adultEligibleBirthYear`·`category`). |
 | GET | `/api/agendas/:agendaKey` | 아젠다 상세. 베일 상태와 연령 제한에 따라 본문 반환 여부를 서버가 결정합니다(`age_restricted` 사유 포함). |
 | POST | `/api/agendas/:agendaKey/reflections` | 내 사색 제출(아젠다당 1개). 성인 제한 아젠다(part1)는 한국 청소년보호법 기준으로 만 19세가 되는 해의 1월 1일부터 접근할 수 있습니다. |
 | POST | `/api/posts/:postId/replies` | 대댓글 작성. 해제 후에만 허용합니다. |
 | POST | `/api/reports` | 글·대댓글 신고 접수. 신고 수는 응답에 노출하지 않습니다. |
-| POST | `/api/applications` | 모의 결제/무료체험 신청 접수. 카드정보를 받지 않습니다. `Idempotency-Key`는 소유자(userId/게스트 이메일) 단위로 스코프되며, 분당 5회 제한을 적용합니다. (레이트리밋은 메모리 기준이라 서버 재시작 시 초기화됩니다 — 실배포 전 DB 기반으로 교체 예정) |
+| POST | `/api/applications` | 무료체험 신청(로그인 필요). 신청 시점부터 168시간(1주) 체험을 부여하며 계정당 1회만 가능합니다. 카드정보를 받지 않습니다. `Idempotency-Key`는 로그인 사용자(userId) 단위로 스코프되며, IP·이메일 기준 분당 5회 제한을 적용합니다. (레이트리밋은 메모리 기준이라 서버 재시작 시 초기화됩니다 — 실배포 전 DB 기반으로 교체 예정) |
 | PATCH | `/api/admin/posts/:postId/hide` | 운영자 사색 숨김. `X-Admin-Token` 헤더로 `ADMIN_TOKEN`을 검증합니다. |
 | PATCH | `/api/admin/replies/:replyId/hide` | 운영자 대댓글 숨김. `X-Admin-Token` 헤더로 검증합니다. |
+
+### 마스터 역할과 관리자 숨김의 구분
+
+- **마스터**: `MASTER_EMAIL`과 같은 이메일이면서 `role='master'`인 계정입니다. 가입만으로는 부여되지 않으며, `ALLOW_MASTER_SIGNUP=true`일 때 `MASTER_EMAIL`과 같은 이메일로 가입해야 `role='master'`가 부여됩니다. 마스터는 로그인 세션으로 인증하고 회원 목록 조회, 멤버십 기간 조정, 회원 비밀번호 리셋(마스터 계정·탈퇴 계정 제외), 어젠다 제안 검토를 할 수 있습니다. `MASTER_EMAIL`을 설정하지 않으면 마스터 기능은 꺼집니다.
+- **관리자 숨김 API**: 마스터와 별개로 `ADMIN_TOKEN`을 `X-Admin-Token` 헤더로 검증합니다. 미설정 시 `503`, 잘못된 토큰은 `401`입니다.
+
+### 비밀번호 재설정(SMTP)
+
+- `POST /api/auth/password-reset/request`는 계정 존재 여부와 무관하게 같은 안내 문구를 반환합니다. 토큰은 30분 동안 유효하고 1회만 사용할 수 있습니다.
+- `SMTP_HOST`와 `SMTP_FROM`이 모두 설정됐을 때만 메일을 발송합니다. 설정이 없으면 발송하지 않으며, 개발·테스트에서 `DEV_ECHO_RESET_LINK=true`(비운영 한정)일 때만 링크를 응답·로그로 확인할 수 있습니다.
+- `POST /api/auth/password-reset/confirm`으로 비밀번호를 바꾸면 해당 계정의 기존 세션이 모두 해제됩니다.
 
 ## 구현 범위 (Must 9개, 서버 버전 기준)
 
@@ -91,15 +126,22 @@ npm test
 | M6 대댓글 선택 작성/열람 | 구현 | 해제 후에만 작성과 열람을 허용하며, 강제가 아닙니다. |
 | M7 신고 버튼(해제된 글마다 실제 버튼), 신고 수 비공개 | 구현 | 해제된 글과 대댓글에 신고 버튼을 두고, 신고 수는 어떤 응답에도 노출하지 않습니다. |
 | M8 운영자 숨김 | 부분 구현 | 관리자 화면 없이 `ADMIN_TOKEN` 헤더(`X-Admin-Token`) 기반 API(`PATCH /api/admin/posts/:postId/hide`, `PATCH /api/admin/replies/:replyId/hide`)와 숨김 플래그로 대체합니다. 관리자 화면 없음. |
-| M9 모의 결제/신청 폼 | 부분 구현 | 모의 신청만 구현합니다. 월 4,900원·무료체험 1주 안내와 신청 접수·사용 로그 기록만 수행하며, 실PG 결제와 카드정보 수집은 없습니다. 멱등성 키와 분당 5회 제한으로 중복·스팸을 차단합니다. |
-| 정보주체 권리(탈퇴·동의 철회) | 구현(초안 단계) | 탈퇴 API/UI: 본인 글 목록 표시 후 선택 파기, 나머지는 익명 보존. 개인정보처리방침·이용약관·보관·파기 정책은 `compliance/*-DRAFT.md` 초안 상태이며 법률전문가 검토가 필요합니다. 공개 출시 전 필수 조치(처리방침 확정, 보관 기간 확정)는 `compliance/COMPLIANCE-REVIEW.md` 참조. |
+| M9 모의 결제/신청 폼 | 부분 구현 | 모의 신청만 구현합니다. 로그인한 회원의 무료체험 신청(`POST /api/applications`)에 신청 시점부터 168시간(1주) 체험을 부여하며 계정당 1회만 허용합니다(탈퇴 후 같은 이메일 재가입의 재지급은 단기 해시 저장소로 차단). 다만 이메일 해시(`trial_redemption_hashes`)는 기본 180일(`TRIAL_HASH_RETENTION_DAYS`) 뒤 만료·삭제되므로 **180일이 지나면 같은 이메일로도 다시 무료체험을 받을 수 있습니다**. 실PG 결제와 카드정보 수집은 없습니다. 멱등성 키와 분당 5회 제한으로 중복·스팸을 차단합니다. |
+| 정보주체 권리(탈퇴·동의 철회·정정) | 구현(초안 단계) | 탈퇴 API/UI: 본인 글 목록 표시 후 선택 파기, 나머지는 익명 보존. 닉네임 변경, 논총 동의 철회/재동의, 생년월일 1회 보정, 비밀번호 재설정을 제공합니다(이메일 변경은 없음). 개인정보처리방침·이용약관·보관·파기 정책은 `compliance/*-DRAFT.md` 초안 상태이며 법률전문가 검토가 필요합니다. 공개 출시 전 필수 조치(처리방침 확정, 가입 화면 링크, 보관 기간 확정)는 `compliance/COMPLIANCE-REVIEW.md` 참조. |
 
 ## 데이터와 백업
 
-- 데이터 위치: 기본값 `server/data/coffeehouse.db`(SQLite 파일). 서버가 없으면 시작 시 자동으로 생성합니다. 데이터가 비어 있으면 샘플 사색 글과 대댓글이 함께 들어갑니다.
-- 주요 테이블: `users`, `posts`(사색), `replies`(대댓글), `reports`, `applications`, `sessions`, `events`.
+- 데이터 위치: 기본값 `server/data/coffeehouse.db`(SQLite, WAL 모드). DB 파일이 없으면 시작 시 자동으로 생성합니다. 데이터가 비어 있으면 샘플 사색 글과 대댓글이 함께 들어갑니다.
+- 주요 테이블: `users`, `posts`(사색), `replies`(대댓글), `reports`, `applications`, `sessions`, `events`, `nickname_history`, `password_resets`, `agenda_proposals`, `trial_redemption_hashes`(무료체험 반복 지급 방지용 이메일 일방향 HMAC, 계정 미연결).
+- 개인정보 암호화: 이메일·닉네임은 `DATA_ENCRYPTION_KEY`로 AES-256-GCM 암호화해 저장하고, 조회는 HMAC 해시(`email_hash`, `nickname_hash`)로 합니다. 운영에서 키를 환경변수로 주지 않으면 서버가 DB 옆에 `coffeehouse.db.encryption-key` 파일을 만들어 사용합니다.
 - `.gitignore` 대상: `node_modules/`, `.env`, `server/data/`, `*.db`, `*.db-shm`, `*.db-wal`, `.DS_Store`
-- 백업: DB 파일 복사가 필요합니다. 서버를 중단한 뒤 `server/data/coffeehouse.db`를 복사해 보관하세요. WAL 파일(`coffeehouse.db-wal`, `coffeehouse.db-shm`)이 남아 있으면 함께 복사해야 데이터가 누락되지 않습니다.
+- 백업: DB는 WAL 모드(`PRAGMA journal_mode = WAL`)입니다. **서버가 실행 중일 때 `coffeehouse.db` 파일만 복사하면 최근 커밋이 빠지거나 `-wal`과 어긋날 수 있습니다.** 안전한 백업은 ① 서버를 중단한 뒤 `coffeehouse.db`(+ 있으면 `coffeehouse.db-wal`·`coffeehouse.db-shm`)를 복사하거나, ② `VACUUM INTO`로 일관된 사본 하나를 만드는 것입니다. 또한 `DATA_ENCRYPTION_KEY`(미설정 시 DB 옆 `coffeehouse.db.encryption-key` 파일)가 없으면 백업본의 이메일·닉네임을 복호화할 수 없으므로 키 파일을 DB와 함께 보관하고, 운영에서는 고정된 `DATA_ENCRYPTION_KEY` 환경변수 사용을 강력히 권장합니다.
+
+### 스키마 마이그레이션
+
+- **스키마 마이그레이션의 원본(source of truth)은 `server/server.js`의 서버 기동 시 마이그레이션 블록입니다.** 서버가 시작될 때 `CREATE TABLE IF NOT EXISTS`와 기존 DB용 `ALTER TABLE`·인덱스 생성·평문 이메일/닉네임 암호화 변환이 자동으로 적용됩니다.
+- `migrate-database.mjs`는 서버를 띄우지 않고 기존 DB 파일에 `users.trial_started_at` 컬럼만 단독으로 확인·추가해야 할 때 쓰는 보조 스크립트입니다. 실패하면 트랜잭션을 롤백하고 종료 코드 1로 끝납니다. 운영 DB에 바로 실행하지 말고 백업 사본에서 먼저 리허설하세요(`pm/DEPLOYMENT-RUNBOOK.md` §6.1).
+- `npm test`(스모크 테스트)는 임시 DB와 임시 포트로 서버를 띄워 검증합니다. GitHub Actions CI 워크플로(`.github/workflows/ci.yml`, `main` 푸시와 모든 PR에서 Node 22로 `npm test` 실행)는 **현재 저장소에 파일이 없습니다.** GitHub App 토큰에 `workflows` 권한이 없어 브랜치에 커밋하지 못했고, 워크플로 템플릿은 PR #2 본문에 수록돼 있습니다. 저장소 관리자가 GitHub 웹에서 `.github/workflows/ci.yml`을 수동으로 추가하기 전까지 CI는 실행되지 않으므로, 그때까지는 `npm test`를 로컬에서 직접 실행해야 합니다.
 
 ## 금지 범위 준수 확인
 
@@ -122,12 +164,16 @@ npm test
 
 ```text
 digital-coffeehouse-mvp/
-  index.html            랜딩, 아젠다 상세, 회원가입, 무료체험 신청 화면
+  index.html            랜딩, 아젠다 상세, 회원가입, 비밀번호 재설정, 무료체험 신청 화면
   styles.css            스타일
   app.js                서버 API 연동 클라이언트
+  migrate-database.mjs  레거시 DB용 trial_started_at 컬럼 보조 스크립트(원본은 server/server.js)
   server/
-    server.js           Node.js 빌트인 API 서버(베일 게이트 강제 포함)
+    server.js           Node.js 빌트인 API 서버(베일 게이트·연령 제한·스키마 마이그레이션 포함)
+    nickname-policy.js  닉네임 정책 모듈
     smoke-test.mjs      npm test 스모크 테스트
+  .github/workflows/
+    ci.yml              (미커밋) CI 템플릿 — PR #2 본문에 수록, GitHub 웹에서 수동 추가 전까지 자동 실행 안 됨
   SPEC.md               확정 스펙
   .env.example          환경변수 예시
   README.md             이 문서
