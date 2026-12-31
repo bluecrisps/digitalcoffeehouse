@@ -126,7 +126,7 @@ npm test
 | M6 대댓글 선택 작성/열람 | 구현 | 해제 후에만 작성과 열람을 허용하며, 강제가 아닙니다. |
 | M7 신고 버튼(해제된 글마다 실제 버튼), 신고 수 비공개 | 구현 | 해제된 글과 대댓글에 신고 버튼을 두고, 신고 수는 어떤 응답에도 노출하지 않습니다. |
 | M8 운영자 숨김 | 부분 구현 | 관리자 화면 없이 `ADMIN_TOKEN` 헤더(`X-Admin-Token`) 기반 API(`PATCH /api/admin/posts/:postId/hide`, `PATCH /api/admin/replies/:replyId/hide`)와 숨김 플래그로 대체합니다. 관리자 화면 없음. |
-| M9 모의 결제/신청 폼 | 부분 구현 | 모의 신청만 구현합니다. 로그인한 회원의 무료체험 신청(`POST /api/applications`)에 신청 시점부터 168시간(1주) 체험을 부여하며 계정당 1회만 허용합니다(탈퇴 후 같은 이메일 재가입의 재지급은 단기 해시 저장소로 차단). 실PG 결제와 카드정보 수집은 없습니다. 멱등성 키와 분당 5회 제한으로 중복·스팸을 차단합니다. |
+| M9 모의 결제/신청 폼 | 부분 구현 | 모의 신청만 구현합니다. 로그인한 회원의 무료체험 신청(`POST /api/applications`)에 신청 시점부터 168시간(1주) 체험을 부여하며 계정당 1회만 허용합니다(탈퇴 후 같은 이메일 재가입의 재지급은 단기 해시 저장소로 차단). 다만 이메일 해시(`trial_redemption_hashes`)는 기본 180일(`TRIAL_HASH_RETENTION_DAYS`) 뒤 만료·삭제되므로 **180일이 지나면 같은 이메일로도 다시 무료체험을 받을 수 있습니다**. 실PG 결제와 카드정보 수집은 없습니다. 멱등성 키와 분당 5회 제한으로 중복·스팸을 차단합니다. |
 | 정보주체 권리(탈퇴·동의 철회·정정) | 구현(초안 단계) | 탈퇴 API/UI: 본인 글 목록 표시 후 선택 파기, 나머지는 익명 보존. 닉네임 변경, 논총 동의 철회/재동의, 생년월일 1회 보정, 비밀번호 재설정을 제공합니다(이메일 변경은 없음). 개인정보처리방침·이용약관·보관·파기 정책은 `compliance/*-DRAFT.md` 초안 상태이며 법률전문가 검토가 필요합니다. 공개 출시 전 필수 조치(처리방침 확정, 가입 화면 링크, 보관 기간 확정)는 `compliance/COMPLIANCE-REVIEW.md` 참조. |
 
 ## 데이터와 백업
@@ -141,7 +141,7 @@ npm test
 
 - **스키마 마이그레이션의 원본(source of truth)은 `server/server.js`의 서버 기동 시 마이그레이션 블록입니다.** 서버가 시작될 때 `CREATE TABLE IF NOT EXISTS`와 기존 DB용 `ALTER TABLE`·인덱스 생성·평문 이메일/닉네임 암호화 변환이 자동으로 적용됩니다.
 - `migrate-database.mjs`는 서버를 띄우지 않고 기존 DB 파일에 `users.trial_started_at` 컬럼만 단독으로 확인·추가해야 할 때 쓰는 보조 스크립트입니다. 실패하면 트랜잭션을 롤백하고 종료 코드 1로 끝납니다. 운영 DB에 바로 실행하지 말고 백업 사본에서 먼저 리허설하세요(`pm/DEPLOYMENT-RUNBOOK.md` §6.1).
-- `npm test`(스모크 테스트)는 임시 DB와 임시 포트로 서버를 띄워 검증하며, GitHub Actions(`.github/workflows/ci.yml`)에서 `main` 푸시와 모든 PR마다 Node 22로 자동 실행됩니다.
+- `npm test`(스모크 테스트)는 임시 DB와 임시 포트로 서버를 띄워 검증합니다. GitHub Actions CI 워크플로(`.github/workflows/ci.yml`, `main` 푸시와 모든 PR에서 Node 22로 `npm test` 실행)는 **현재 저장소에 파일이 없습니다.** GitHub App 토큰에 `workflows` 권한이 없어 브랜치에 커밋하지 못했고, 워크플로 템플릿은 PR #2 본문에 수록돼 있습니다. 저장소 관리자가 GitHub 웹에서 `.github/workflows/ci.yml`을 수동으로 추가하기 전까지 CI는 실행되지 않으므로, 그때까지는 `npm test`를 로컬에서 직접 실행해야 합니다.
 
 ## 금지 범위 준수 확인
 
@@ -173,7 +173,7 @@ digital-coffeehouse-mvp/
     nickname-policy.js  닉네임 정책 모듈
     smoke-test.mjs      npm test 스모크 테스트
   .github/workflows/
-    ci.yml              push(main)·PR마다 npm test 실행
+    ci.yml              (미커밋) CI 템플릿 — PR #2 본문에 수록, GitHub 웹에서 수동 추가 전까지 자동 실행 안 됨
   SPEC.md               확정 스펙
   .env.example          환경변수 예시
   README.md             이 문서

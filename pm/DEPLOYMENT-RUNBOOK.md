@@ -107,6 +107,7 @@ Copy-Item server\data\coffeehouse.db.encryption-key ".\backups\$stamp\" -ErrorAc
 ## 4. 배포 및 기동
 
 1. 배포 전 백업(§3)을 완료하고, 배포할 코드 버전(커밋 해시)을 기록한다. **[제안]**
+   - 코드 검증은 `npm test`(스모크 테스트)로 한다. **[사실]** GitHub Actions CI 워크플로(`.github/workflows/ci.yml`, `main` 푸시·모든 PR에서 Node 22로 `npm test` 실행) 템플릿은 PR #2 본문에 준비돼 있으나, GitHub App 토큰에 `workflows` 권한이 없어 **아직 저장소 브랜치에 커밋되지 않았습니다.** 저장소 관리자가 GitHub 웹에서 `.github/workflows/ci.yml`을 수동으로 추가하기 전까지 CI는 자동 실행되지 않으므로, 그때까지는 로컬에서 `npm test`를 직접 실행해 통과를 확인한다. **[사실]**
 2. `.env`에 §2.3 값을 설정한다. 특히 `COOKIE_SECURE=true`, `ADMIN_TOKEN`을 확인한다.
 3. 서버를 기동한다: `npm start` 또는 `node server/server.js`. **[사실]** 기동 로그의 `Server listening on http://...`를 확인한다.
 4. HTTPS 프록시가 있으면 프록시 경유 주소로 접속해 정적 파일과 폰트(`/fonts/*.woff2`)가 정상 서빙되는지 확인한다. 폰트는 자체 호스팅이며 외부 CDN에 의존하지 않는다. **[사실]**

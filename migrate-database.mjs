@@ -31,6 +31,7 @@
 //   운영에서는 고정된 DATA_ENCRYPTION_KEY 환경변수를 강력 권장합니다.
 // - 마이그레이션 리허설로 사본에 서버를 띄울 때도 운영과 같은 키(같은 DATA_ENCRYPTION_KEY
 //   환경변수 또는 같은 coffeehouse.db.encryption-key 파일)를 써야 합니다.
+// - 마이그레이션 후 `PRAGMA integrity_check`로 DB 무결성을 확인하며, 결과가 `ok`가 아니면 실패(종료 코드 1)로 끝납니다.
 // - 실패하면 트랜잭션을 롤백하고 종료 코드 1로 끝납니다. (성공으로 오인되는 0 종료 금지)
 
 import { DatabaseSync } from 'node:sqlite';
@@ -103,6 +104,16 @@ try {
 
   const newColumns = db.prepare('PRAGMA table_info(users)').all();
   console.log('[DB Migration] Current columns:', newColumns.map((c) => c.name));
+
+  // db를 닫기 전에 DB 무결성을 확인합니다. ok가 아니면 실패로 처리합니다.
+  const integrityRows = db.prepare('PRAGMA integrity_check').all();
+  const integrityMessages = integrityRows.map((row) => Object.values(row)[0]);
+  const integrityOk = integrityMessages.length === 1 && integrityMessages[0] === 'ok';
+  console.log('[DB Migration] integrity_check:', integrityOk ? 'ok' : integrityMessages.join('; '));
+  if (!integrityOk) {
+    throw new Error(`integrity_check 실패: ${integrityMessages.join('; ')}`);
+  }
+
   console.log('[DB Migration] Migration completed');
 } catch (error) {
   console.error('[DB Migration] Migration failed:', error.message);
