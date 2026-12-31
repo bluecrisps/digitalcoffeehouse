@@ -126,7 +126,7 @@
         <table class="ledger">
           <tbody>
             <tr><th scope="row">구독료</th><td class="ledger__figure">월 4,900원</td></tr>
-            <tr><th scope="row">무료체험</th><td>가입 시점부터 1주일 (168시간)</td></tr>
+            <tr><th scope="row">무료체험</th><td>신청 시점부터 1주일 (168시간)</td></tr>
             <tr><th scope="row">카드정보</th><td>수집하지 않습니다</td></tr>
             <tr><th scope="row">실제 결제</th><td>실시간 결제가 아닙니다. 신청 접수만 기록합니다.</td></tr>
           </tbody>
@@ -215,7 +215,21 @@
 
         <div class="check-field">
           <input id="signup-terms" name="terms" type="checkbox" required>
-          <label for="signup-terms">(필수) 이용약관에 동의합니다. 회원 글의 권리는 작성자에게 있으며, 서비스 운영에 필요한 표시와 보관만을 허락합니다.</label>
+          <label for="signup-terms">[필수] 이용약관에 동의합니다. <a class="consent-link" href="/terms" target="_blank" rel="noopener">(초안 보기)</a></label>
+        </div>
+
+        <div class="check-field">
+          <input id="signup-privacy" name="privacy" type="checkbox" required aria-describedby="signup-privacy-summary">
+          <label for="signup-privacy">[필수] 개인정보 수집·이용에 동의합니다. <a class="consent-link" href="/privacy" target="_blank" rel="noopener">(초안 보기)</a></label>
+        </div>
+        <div class="privacy-summary" id="signup-privacy-summary">
+          <p class="privacy-summary__title">개인정보 수집·이용 요약</p>
+          <ul class="privacy-summary__list">
+            <li><strong>수집 항목</strong> 이메일, 닉네임, 생년월일, 비밀번호(암호화/해시 저장)</li>
+            <li><strong>이용 목적</strong> 회원 식별, 서비스 제공, 연령 확인 및 청소년 보호, 부정 이용·무료체험 반복 방지</li>
+            <li><strong>보유 기간</strong> 탈퇴 시 계정 식별정보(이메일·비밀번호·닉네임)는 익명화하며, 작성한 글·대댓글은 익명으로 유지(탈퇴 화면에서 선택 삭제 가능). 무료체험을 이용한 경우에 한해 재지급 방지용 이메일 해시(HMAC)만 180일 보관 후 자동 파기.</li>
+          </ul>
+          <p class="field-hint">필수 항목 미동의 시 가입할 수 없습니다. 본 약관·처리방침은 <strong>초안</strong>이며 정식 공개 전 외부 법률 검토 후 확정됩니다.</p>
         </div>
 
         <div class="consent-well">
