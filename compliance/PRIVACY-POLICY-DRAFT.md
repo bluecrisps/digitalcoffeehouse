@@ -30,7 +30,7 @@
 | 신고 기록 (사유·신고자·대상) | 모더레이션 접수·처리 | 신고 제출 시. 사유 최대 500자 (프론트는 유형 선택+고정 문구 전송) | `reports.reason, reporter_id, target_type/id, status` | 정의 없음. `status` 전이(received→hidden/dismissed) 처리 코드 없음 | [제안] 처리 완료 후 3년 (분쟁 대응), 법률 확정 필요. 탈퇴 시 신고자 식별 정보 익명화 |
 | 모의 신청 이메일·신청 메모(source) | 무료체험/유료 모의 신청 접수 (실결제 아님, 카드정보 미수집) | `POST /api/applications`. 로그인 시 본인 이메일 자동, 게스트는 입력 이메일. 메모는 선택(최대 100자 절단 저장) | `applications.email, user_id, source` (+로그인 회원 `users.applied_at`) | 정의 없음. 중복 차단 없음 | [제안] 접수 후 1년, 법률 확정 필요 |
 | 신청 폼 "이름 또는 닉네임" 입력 | — | **[사실]** 화면에서 입력받으나 서버로 전송·저장되지 않음 (payload는 email/source만). 실제 수집 항목 아님 | 저장 없음 | 해당 없음 | 처리방침·화면 고지를 실제 수집 기준으로 일치시킬 것 |
-| 세션 토큰 (해시) | 로그인 유지 | 가입·로그인 시 발급. 원문은 쿠키에만, DB에는 sha256 해시 저장 | `sessions.token_hash, expires_at` | **7일 TTL [사실·확정]**. 만료 시 조회할 때 해당 행만 lazy 삭제, 일괄 정리 배치 없음 | 7일 유지 + 만료 행 정기 정리 배치 도입 [제안] |
+| 세션 토큰 (해시) | 로그인 유지 | 가입·로그인 시 발급. 원문은 쿠키에만, DB에는 sha256 해시 저장 | `sessions.token_hash, expires_at` | **7일 TTL [사실·확정]**. 만료 시 조회할 때 해당 행만 lazy 삭제, 기동 시 + 주기(기본 1시간) 정리 배치로 만료 행 일괄 삭제(PR #5) | 7일 유지 + 만료 행 정기 정리 배치 (**구현됨**, PR #5) |
 | 이벤트 로그 | 운영 기록 (signup/login/logout/reflection/reply/report/application/admin/nickname_changed) | 각 핸들러 자동 기록. **`application_received` 이벤트 detail에 신청 이메일 원문이 포함됨 [사실]** | `events.type, user_id, detail(JSON), created_at` | 정의 없음 (무기한) | [제안] 1년. 이메일 포함 detail은 마스킹 또는 동일 기간 파기 |
 | 로그인 실패 기록 (IP+이메일) | 로그인 무차별 시도 제한 (10회/15분) | 로그인 시도 시 | **DB에 저장하지 않음.** 메모리 Map에만 보관, 서버 재시작 시 소멸 | 최대 15분 (메모리) [사실] | 현행 유지. 처리방침에 메모리 보관 사실 고지 |
 
@@ -70,7 +70,7 @@
 ## 6. 개인정보의 파기
 
 - 파기 대상·방법(hard delete / 익명화)·보관 기간표는 `compliance/RETENTION-POLICY.md`를 따른다.
-- 현재 코드에서 삭제가 구현된 것은 세션 행(`DELETE FROM sessions`: 로그아웃·만료 lazy 삭제)뿐이며, 회원·글·신고·신청·로그의 파기 배치는 아직 없다. **[사실]**
+- 현재 코드에서 삭제가 구현된 것은 세션 행(`DELETE FROM sessions`: 로그아웃·만료 lazy 삭제, PR #5의 정기 정리 배치 포함), 비밀번호 재설정 토큰(`password_resets`, 30분 만료), 이메일 인증 토큰(`email_verifications`, 30분 만료), 무료체험 해시(`trial_redemption_hashes`, 기본 180일)이며, 회원·글·신고·신청·로그의 만료 파기 배치는 아직 없다. **[사실]**
 
 ## 7. 개인정보처리방침의 개정
 

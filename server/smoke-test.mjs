@@ -2437,6 +2437,163 @@ async function main() {
     await legacyMaster.stop();
   }
 
+  // --- PR #5: 만료 데이터 정리 배치 (기동 시 1회 + 주기) ---
+  {
+    const { DatabaseSync } = await import("node:sqlite");
+    const expiredAt = "2000-01-01T00:00:00.000Z";
+    const validAt = "2999-01-01T00:00:00.000Z";
+    const nowAt = new Date().toISOString();
+
+    const cleanupSrv = await startExtraServer("cleanup", {
+      CLEANUP_INTERVAL_MS: "1000",
+      NODE_ENV: "test",
+      MASTER_EMAIL: "",
+      ALLOW_MASTER_SIGNUP: "",
+      SMTP_HOST: "",
+      SMTP_FROM: "",
+      SMTP_USER: "",
+      SMTP_PASS: "",
+    });
+    const cUser = new Client(cleanupSrv.base);
+    const cEmail = `cleanup-${Date.now()}@example.com`;
+    const cReg = await cUser.post("/api/auth/register", {
+      email: cEmail,
+      password: "cleanup-password-12",
+      nickname: "정리 배치 테스터",
+      termsConsent: true,
+      privacyConsent: true,
+      birthDate: "1990-01-15",
+    });
+    const cUserId = cReg.json?.user?.id;
+
+    const makeMarkers = (tag) => ({
+      expSess: `expired-session-${tag}`,
+      valSess: `valid-session-${tag}`,
+      expReset: `expired-reset-${tag}`,
+      valReset: `valid-reset-${tag}`,
+      expVerify: `expired-verify-${tag}`,
+      valVerify: `valid-verify-${tag}`,
+    });
+    const insertFixtures = (conn, m, hashes) => {
+      conn.prepare("INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)")
+        .run(m.expSess, cUserId, expiredAt, expiredAt);
+      conn.prepare("INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)")
+        .run(m.valSess, cUserId, nowAt, validAt);
+      conn.prepare("INSERT INTO password_resets (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)")
+        .run(m.expReset, cUserId, nowAt, expiredAt);
+      conn.prepare("INSERT INTO password_resets (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)")
+        .run(m.valReset, cUserId, nowAt, validAt);
+      conn.prepare(
+        "INSERT INTO email_verifications (token_hash, user_id, purpose, created_at, expires_at, used_at, attempts) VALUES (?, ?, 'master_promotion', ?, ?, NULL, 0)"
+      ).run(m.expVerify, cUserId, nowAt, expiredAt);
+      conn.prepare(
+        "INSERT INTO email_verifications (token_hash, user_id, purpose, created_at, expires_at, used_at, attempts) VALUES (?, ?, 'master_promotion', ?, ?, NULL, 0)"
+      ).run(m.valVerify, cUserId, nowAt, validAt);
+      conn.prepare("INSERT INTO trial_redemption_hashes (email_hmac, created_at, expires_at) VALUES (?, ?, ?)")
+        .run(hashes.exp, nowAt, expiredAt);
+      conn.prepare("INSERT INTO trial_redemption_hashes (email_hmac, created_at, expires_at) VALUES (?, ?, ?)")
+        .run(hashes.val, nowAt, validAt);
+    };
+    const existsIn = (conn, table, column, value) =>
+      conn.prepare(`SELECT COUNT(*) AS c FROM ${table} WHERE ${column} = ?`).get(value).c;
+
+    // 1) 주기 정리: 서버 기동 뒤에 넣은 만료 행이 인터벌(1초)로 지워지는지 봅니다.
+    const tag1 = `p1-${Date.now()}`;
+    const m1 = makeMarkers(tag1);
+    const h1 = { exp: "1".repeat(64), val: "2".repeat(64) };
+    const oldEventId = `cleanup-old-event-${tag1}`;
+    const db1 = new DatabaseSync(cleanupSrv.dbPath);
+    db1.exec("PRAGMA busy_timeout = 5000;");
+    insertFixtures(db1, m1, h1);
+    db1.prepare("INSERT INTO events (id, type, user_id, detail, created_at) VALUES (?, 'legacy_event', ?, NULL, ?)")
+      .run(oldEventId, cUserId, expiredAt);
+    db1.close();
+
+    await new Promise((r) => setTimeout(r, 2800));
+
+    const db1After = new DatabaseSync(cleanupSrv.dbPath);
+    db1After.exec("PRAGMA busy_timeout = 5000;");
+    const expiredLeft1 =
+      existsIn(db1After, "sessions", "token_hash", m1.expSess) +
+      existsIn(db1After, "password_resets", "token_hash", m1.expReset) +
+      existsIn(db1After, "email_verifications", "token_hash", m1.expVerify) +
+      existsIn(db1After, "trial_redemption_hashes", "email_hmac", h1.exp);
+    const validKept1 =
+      existsIn(db1After, "sessions", "token_hash", m1.valSess) +
+      existsIn(db1After, "password_resets", "token_hash", m1.valReset) +
+      existsIn(db1After, "email_verifications", "token_hash", m1.valVerify) +
+      existsIn(db1After, "trial_redemption_hashes", "email_hmac", h1.val);
+    const userKept1 = existsIn(db1After, "users", "id", cUserId);
+    const oldEventKept1 = existsIn(db1After, "events", "id", oldEventId);
+    db1After.close();
+    check(
+      "cleanup (periodic): expired sessions/password_resets/email_verifications/trial hashes are purged",
+      cleanupSrv.healthy && cReg.status === 201 && expiredLeft1 === 0,
+      `healthy=${cleanupSrv.healthy} reg=${cReg.status} expiredLeft=${expiredLeft1}`
+    );
+    check(
+      "cleanup (periodic): unexpired rows and non-target data (users, events) are kept",
+      cleanupSrv.healthy && validKept1 === 4 && userKept1 === 1 && oldEventKept1 === 1,
+      `validKept=${validKept1}/4 userKept=${userKept1} oldEventKept=${oldEventKept1}`
+    );
+
+    // 2) 기동 시 정리: DB 사본에 만료/유효 행을 다시 넣고, 긴 주기(1시간)로 재기동해 기동 시 1회만 지워지는지 봅니다.
+    const copyDir = fs.mkdtempSync(path.join(os.tmpdir(), "coffeehouse-cleanup-startup-"));
+    const copyDb = path.join(copyDir, "test.db");
+    for (const suffix of ["", "-wal", "-shm"]) {
+      if (fs.existsSync(cleanupSrv.dbPath + suffix)) {
+        fs.copyFileSync(cleanupSrv.dbPath + suffix, copyDb + suffix);
+      }
+    }
+    await cleanupSrv.stop();
+
+    const tag2 = `p2-${Date.now()}`;
+    const m2 = makeMarkers(tag2);
+    const h2 = { exp: "3".repeat(64), val: "4".repeat(64) };
+    const seedDb = new DatabaseSync(copyDb);
+    seedDb.exec("PRAGMA busy_timeout = 5000;");
+    insertFixtures(seedDb, m2, h2);
+    seedDb.close();
+
+    const startupSrv = await startExtraServer("cleanupstartup", {
+      DATABASE_PATH: copyDb,
+      CLEANUP_INTERVAL_MS: "3600000",
+      NODE_ENV: "test",
+      MASTER_EMAIL: "",
+      ALLOW_MASTER_SIGNUP: "",
+      SMTP_HOST: "",
+      SMTP_FROM: "",
+      SMTP_USER: "",
+      SMTP_PASS: "",
+    });
+    const db2 = new DatabaseSync(copyDb);
+    db2.exec("PRAGMA busy_timeout = 5000;");
+    const expiredLeft2 =
+      existsIn(db2, "sessions", "token_hash", m2.expSess) +
+      existsIn(db2, "password_resets", "token_hash", m2.expReset) +
+      existsIn(db2, "email_verifications", "token_hash", m2.expVerify) +
+      existsIn(db2, "trial_redemption_hashes", "email_hmac", h2.exp);
+    const validKept2 =
+      existsIn(db2, "sessions", "token_hash", m2.valSess) +
+      existsIn(db2, "password_resets", "token_hash", m2.valReset) +
+      existsIn(db2, "email_verifications", "token_hash", m2.valVerify) +
+      existsIn(db2, "trial_redemption_hashes", "email_hmac", h2.val);
+    db2.close();
+    check(
+      "cleanup (startup): expired email_verifications/sessions/password_resets/trial hashes are purged on boot",
+      startupSrv.healthy && expiredLeft2 === 0,
+      `healthy=${startupSrv.healthy} expiredLeft=${expiredLeft2}`
+    );
+    check(
+      "cleanup (startup): unexpired rows are kept on boot",
+      startupSrv.healthy && validKept2 === 4,
+      `validKept=${validKept2}/4`
+    );
+
+    await startupSrv.stop();
+    try { fs.rmSync(copyDir, { recursive: true, force: true }); } catch {}
+  }
+
 }
 
 async function cleanup() {

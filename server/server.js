@@ -167,6 +167,15 @@ const TRIAL_HASH_RETENTION_DAYS = (() => {
   return Math.min(Math.max(n, 1), 730);
 })();
 const TRIAL_HASH_RETENTION_MS = TRIAL_HASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+// 만료 데이터 정리 배치 주기(기본 1시간, 2026-12-31 PR #5).
+// 1000ms 미만이거나 잘못된 값이면 기본값을 씁니다. (스모크 테스트에서만 짧은 주기로 검증)
+const CLEANUP_INTERVAL_MS = (() => {
+  const raw = String(process.env.CLEANUP_INTERVAL_MS || "").trim();
+  if (!/^\d+$/.test(raw)) return 60 * 60 * 1000;
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n) || n < 1000) return 60 * 60 * 1000;
+  return n;
+})();
 const MEMBERSHIP_FREE = "free";
 const MEMBERSHIP_TRIAL = "trial";
 const MEMBERSHIP_PAID = "paid";
@@ -790,6 +799,10 @@ const q = {
   ),
   markApplied: db.prepare("UPDATE users SET applied_at = ?, trial_started_at = ?, trial_ends_at = ?, membership_status = ? WHERE id = ?"),
   purgeExpiredTrialHashes: db.prepare("DELETE FROM trial_redemption_hashes WHERE expires_at <= ?"),
+  // 만료 데이터 정리 배치(2026-12-31 PR #5): expires_at이 지난 임시·인증 행만 삭제합니다.
+  purgeExpiredSessions: db.prepare("DELETE FROM sessions WHERE expires_at <= ?"),
+  purgeExpiredPasswordResets: db.prepare("DELETE FROM password_resets WHERE expires_at <= ?"),
+  purgeExpiredEmailVerifications: db.prepare("DELETE FROM email_verifications WHERE expires_at <= ?"),
   getTrialRedemptionHash: db.prepare(
     "SELECT email_hmac, created_at, expires_at FROM trial_redemption_hashes WHERE email_hmac = ? AND expires_at > ?"
   ),
@@ -828,8 +841,55 @@ function purgeExpiredTrialHashes(nowIsoValue) {
     return 0;
   }
 }
-// 서버 기동 시 1회 만료 해시를 정리합니다.
-purgeExpiredTrialHashes(nowIso());
+// 만료 데이터 정리 배치(2026-12-31 PR #5).
+// 대상은 만료 기준(expires_at)이 명확한 임시·인증 테이블뿐입니다:
+// sessions(7일) · password_resets(30분) · email_verifications(30분) · trial_redemption_hashes(기본 180일).
+// 사용자 계정·글·댓글·신고·신청·이벤트·닉네임 이력 등 보관 기간이 법무 확정 전인 데이터는 건드리지 않습니다.
+function cleanupExpiredRecords(nowIsoValue) {
+  const nowValue = nowIsoValue || nowIso();
+  const removed = { sessions: 0, passwordResets: 0, emailVerifications: 0, trialRedemptionHashes: 0 };
+  const run = (key, fn) => {
+    try {
+      removed[key] = fn() || 0;
+    } catch (err) {
+      console.warn(`만료된 ${key} 정리에 실패했습니다: ${err.message}`);
+    }
+  };
+  run("sessions", () => q.purgeExpiredSessions.run(nowValue).changes || 0);
+  run("passwordResets", () => q.purgeExpiredPasswordResets.run(nowValue).changes || 0);
+  run("emailVerifications", () => q.purgeExpiredEmailVerifications.run(nowValue).changes || 0);
+  run("trialRedemptionHashes", () => purgeExpiredTrialHashes(nowValue));
+  const total = Object.values(removed).reduce((sum, n) => sum + n, 0);
+  if (total > 0) {
+    console.log(
+      `[cleanup] 만료 데이터 정리: sessions=${removed.sessions} password_resets=${removed.passwordResets} email_verifications=${removed.emailVerifications} trial_redemption_hashes=${removed.trialRedemptionHashes}`
+    );
+  }
+  return removed;
+}
+
+let cleanupTimer = null;
+
+// 주기 정리 배치를 시작합니다. .unref()로 프로세스 종료를 막지 않습니다.
+function startCleanupScheduler() {
+  if (cleanupTimer) return cleanupTimer;
+  cleanupTimer = setInterval(() => {
+    cleanupExpiredRecords();
+  }, CLEANUP_INTERVAL_MS);
+  if (typeof cleanupTimer.unref === "function") cleanupTimer.unref();
+  return cleanupTimer;
+}
+
+function stopCleanupScheduler() {
+  if (cleanupTimer) {
+    clearInterval(cleanupTimer);
+    cleanupTimer = null;
+  }
+}
+
+// 서버 기동 시 1회 만료 데이터를 정리하고, 이후 CLEANUP_INTERVAL_MS 주기로 반복합니다.
+cleanupExpiredRecords(nowIso());
+startCleanupScheduler();
 
 // ---------------------------------------------------------------------------
 // 유틸리티
@@ -3455,6 +3515,7 @@ const server = http.createServer((req, res) => {
 });
 
 function closeServer() {
+  stopCleanupScheduler();
   try {
     server.close();
   } catch {
@@ -3482,4 +3543,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { server, db, close: closeServer };
+module.exports = { server, db, close: closeServer, cleanupExpiredRecords, CLEANUP_INTERVAL_MS };
