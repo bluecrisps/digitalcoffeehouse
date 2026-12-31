@@ -56,18 +56,29 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
 | `HOST` / `PORT` | 배포 환경에 맞춤 | 기본 `127.0.0.1:3000` **[사실]** |
 | `DATABASE_PATH` | 운영 DB 경로 | 기본 `server/data/coffeehouse.db`. 우선순위: `DATABASE_PATH`(1순위) → `DB_PATH`(2순위) → 기본값(server.js:112-113). `:memory:` 지원 **[사실]** |
 | `DATA_ENCRYPTION_KEY` | 32바이트 키(hex 64자 또는 base64 32바이트) | 이메일·닉네임 AES-256-GCM 암호화 + HMAC-SHA256 해시용. **운영에서는 고정된 값을 환경변수로 주입하도록 강력 권장**(백업본과 분리 보관). 미설정 시 서버가 DB 옆 `coffeehouse.db.encryption-key` 파일을 자동 생성한다(server.js:229-238, 로컬 개발용). **키를 잃으면 암호화된 이메일·닉네임을 복호화할 수 없고, `.db`만 백업하면 복원 불가** **[사실]** |
-| `MASTER_EMAIL` | 마스터 계정 이메일 | 소문자 정규화. 미설정 시 마스터 기능이 꺼짐. 마스터는 로그인 세션으로 인증(`GET /api/master/members` 등) **[사실]** |
-| `ALLOW_MASTER_SIGNUP` | 최초 부트스트랩 때만 `true`, 이후 미설정 | `true`이고 `MASTER_EMAIL`과 같은 이메일로 가입할 때만 가입 시 `role='master'` 부여. 가입만으로는 마스터가 되지 않음 **[사실: `handleRegister`·`isMasterUser`]** |
-| `SMTP_HOST` / `SMTP_FROM` | 비밀번호 재설정 메일을 보낼 때 설정 | **둘 다 있을 때만** 실제 발송. 없으면 발송하지 않고 계정 존재 여부와 무관한 공통 안내만 반환 **[사실: `SMTP_CONFIGURED`]** |
+| `MASTER_EMAIL` | 마스터 계정 이메일 | 소문자 정규화. 미설정 시 마스터 기능이 꺼짐. 마스터는 `role='master'` + 현재 `MASTER_EMAIL` 일치 + `email_verified_at`(이메일 인증 완료)을 모두 만족해야 하며 로그인 세션으로 인증(`GET /api/master/members` 등) **[사실]** |
+| `ALLOW_MASTER_SIGNUP` | 최초 부트스트랩 때만 `true`, 이후 미설정 | `true`이고 `MASTER_EMAIL`과 같은 이메일로 가입하면 **마스터 승격용 이메일 인증 토큰을 발급**해 인증 메일을 보냄. 가입 시 `role`은 항상 `user`이고 이메일 인증을 완료해야 `role='master'` **[사실: `handleRegister`·`isMasterUser`]** |
+| `SMTP_HOST` / `SMTP_FROM` | 비밀번호 재설정·마스터 이메일 인증 메일을 보낼 때 설정 | **둘 다 있을 때만** 실제 발송. 없으면 발송하지 않고 인증은 대기 상태로 남음(비밀번호 재설정은 계정 존재 여부와 무관한 공통 안내만 반환) **[사실: `SMTP_CONFIGURED`]** |
 | `SMTP_PORT` | `587`(기본) | `SMTP_SECURE=true` 또는 포트 `465`이면 TLS로 바로 연결, 아니고 서버가 STARTTLS를 지원하면 STARTTLS 업그레이드 **[사실]** |
 | `SMTP_SECURE` | `false`(기본) | 위 참조 **[사실]** |
 | `SMTP_USER` / `SMTP_PASS` | SMTP 계정 | 값은 코드·문서·기록에 남기지 않음 **[제안]** |
 | `MAIL_FROM_NAME` | `디지털 커피하우스`(기본) | 발신자 표시 이름 **[사실]** |
-| `PUBLIC_BASE_URL` | 공개 주소(예: `https://<배포주소>`) | 비밀번호 재설정 링크(`/reset-password?token=...`) 앞에 붙임. 미설정 시 상대 경로 **[사실: `handlePasswordResetRequest`]** |
+| `PUBLIC_BASE_URL` | 공개 주소(예: `https://<배포주소>`) | 비밀번호 재설정 링크(`/reset-password?token=...`)와 마스터 이메일 인증 링크(`/#verify-email=...`) 앞에 붙임. 미설정 시 상대 경로 **[사실: `handlePasswordResetRequest`·`buildEmailVerificationUrl`]** |
 | `TRIAL_HASH_PEPPER` | DB 밖 비밀관리 수단에 보관한 별도 pepper | 무료체험 반복 지급 방지용 이메일 HMAC 전용. 미설정 시 `DATA_ENCRYPTION_KEY`를 재사용하므로 **운영에서는 별도 설정 권장** **[사실: `trialEmailHashOf`]** |
 | `TRIAL_HASH_RETENTION_DAYS` | `180`(기본) | `trial_redemption_hashes` 보관 기간(일). 1~730 범위로 보정 **[사실]** |
 | `NODE_ENV` | `production` | `production`이면 `DEV_ECHO_RESET_LINK`를 항상 끔 **[사실: `IS_PRODUCTION`]** |
-| `DEV_ECHO_RESET_LINK` | **미설정(운영 금지)** | 비운영에서만 `true`일 때 재설정 링크를 응답·로그로 에코. 운영(`NODE_ENV=production`)에서는 `true`여도 동작하지 않음 **[사실]** |
+| `DEV_ECHO_RESET_LINK` | **미설정(운영 금지)** | 비운영에서만 `true`일 때 재설정 링크와 이메일 인증 링크(`/#verify-email=...`)를 응답·로그로 에코. 운영(`NODE_ENV=production`)에서는 `true`여도 동작하지 않음 **[사실]** |
+
+### 2.4 마스터 승격(이메일 인증)과 안전한 배포 순서 **[사실: 2026-12-31 PR #4]**
+
+- 마스터 판정은 `role='master'` + 현재 `MASTER_EMAIL` 일치 + `users.email_verified_at` 존재의 세 조건입니다. 가입 시 `role`은 항상 `user`이며, `ALLOW_MASTER_SIGNUP=true`이고 `MASTER_EMAIL`과 같은 이메일로 가입하면 `email_verifications`(`purpose='master_promotion'`) 토큰이 발급되고 인증 메일이 발송됩니다(30분 유효·1회용·실패 5회 시 무효화, 시간당 재요청 계정·IP 각 3회).
+- **no grandfathering(기존 마스터 예외 없음)**: 기존 DB에는 `users.email_verified_at` 컬럼만 추가되고 값을 채우지 않습니다. 업그레이드 전 `role='master'` 계정도 `email_verified_at IS NULL`이면 마스터 권한이 없습니다. 기존 마스터는 로그인 후 MY의 "마스터 이메일 인증"에서 인증 메일을 다시 요청해 링크(`/#verify-email=...`)를 열거나, SMTP 미설정 시 아래 수동 승격을 실행해야 합니다.
+- **안전한 배포 순서 (반드시 이 순서로)**: **SMTP 설정 확인 → 마스터 계정 이메일 재인증(또는 SMTP 미설정 시 `promote-master.mjs` 수동 승격) → 서비스 공개**
+  1. **SMTP 설정 확인** — `SMTP_HOST`·`SMTP_FROM`·`PUBLIC_BASE_URL`로 비밀번호 재설정 메일과 마스터 이메일 인증 메일이 실제 도착하는지 확인한다. 메일의 인증 토큰은 `/#verify-email=...` 조각(해시)에 있고, 프론트가 읽어 POST 본문(`POST /api/auth/verify-email/confirm`, `{ token }`)으로만 보낸다(Referer·서버 접근 로그에 남지 않음). **[사실]**
+  2. **마스터 계정 이메일 재인증** — 배포 후 `MASTER_EMAIL` 계정으로 로그인해 MY의 "인증 메일 다시 보내기"(`POST /api/auth/verify-email/request`)로 메일을 받고 링크를 열어 인증을 완료한다. 성공 후 `GET /api/master/members`가 200인지, DB `users.role='master'`·`email_verified_at`이 기록됐는지 확인한다. **[사실]**
+     - **SMTP를 설정할 수 없으면(수동 승격)**: 서버가 쓰는 DB와 같은 경로·같은 키로 `node server/promote-master.mjs --email <MASTER_EMAIL>`를 실행한다. 대상 `user id`·현재 `role`·`email_verified_at`을 보여 주고 `yes` 입력을 요구한다(테스트·자동화는 `--yes`). `MASTER_EMAIL`과 이메일이 다르거나, 계정이 없거나, 탈퇴 계정이면 종료 코드 1로 중단한다. 승격은 `role='master'`·`email_verified_at=now`를 한 트랜잭션에서 기록하고 미사용 인증 토큰을 정리한다. DB 경로는 `DATABASE_PATH` → `DB_PATH` → `server/data/coffeehouse.db`(프로젝트 루트 기준), 키는 `DATA_ENCRYPTION_KEY` 또는 `<dbPath>.encryption-key`를 쓰며, 키가 없으면 새로 만들지 않고 실패한다. 운영 DB 전에는 백업 사본에서 먼저 리허설한다. **[사실: `server/promote-master.mjs`]**
+     - 비상시 직접 SQL(백업 후, 서버 중단 상태 권장): `UPDATE users SET role='master', email_verified_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id='<user id>';`
+  3. **서비스 공개** — 1·2가 끝나고 `GET /api/master/members`가 200으로 마스터 기능이 동작하는 것을 확인한 뒤 공개한다. `ALLOW_MASTER_SIGNUP`은 마스터 인증이 끝난 뒤 끄고, 기존 `role='master'` 행이 `email_verified_at IS NULL`인 상태로 공개되지 않았는지 확인한다. **[사실/제안]**
 
 ## 3. DB 백업 절차
 
@@ -144,7 +155,8 @@ curl.exe -i -X PATCH https://<배포주소>/api/admin/posts/<글ID>/hide -H "X-A
 4. 대댓글 작성, 신고 접수(`received`만 반환, 신고 수 미노출) 확인
 5. 모의 신청 접수 확인 (카드정보 입력란이 없고 실제 결제가 이루어지지 않는지 화면·응답으로 확인) **[사실: 현행 동작]**
 6. 로그아웃 후 재접속 시 로그인 필요 상태 확인
-7. 비밀번호 재설정: `POST /api/auth/password-reset/request`가 계정 존재 여부와 무관한 공통 안내를 반환하는지 확인하고, SMTP 설정 시 실제 메일이 도착해 30분 내 링크로 새 비밀번호를 설정할 수 있는지 확인한다. 설정 후 해당 계정의 기존 세션이 해제되는지도 본다. **[사실: `handlePasswordResetRequest`·`handlePasswordResetConfirm`]**
+7. 비밀번호 재설정: `POST /api/auth/password-reset/request`가 계정 존재 여부와 무관한 공통 안내를 반환하는지 확인하고(이메일 시간당 3회·IP 시간당 10회 초과 시 429), SMTP 설정 시 실제 메일이 도착해 30분 내 링크로 새 비밀번호를 설정할 수 있는지 확인한다. 설정 후 해당 계정의 기존 세션이 해제되는지도 본다. **[사실: `handlePasswordResetRequest`·`handlePasswordResetConfirm`]**
+8. 마스터 이메일 인증: `MASTER_EMAIL` 계정으로 `POST /api/auth/verify-email/request` → 메일 링크(`/#verify-email=...`) 열기 → `POST /api/auth/verify-email/confirm`(본문 `{ token }`) 후 `GET /api/auth/me`의 `isMaster: true`·`GET /api/master/members` 200을 확인한다. `MASTER_EMAIL`이 아닌 계정의 재요청은 403, 만료·재사용 토큰은 400인지도 본다. **[사실: `handleEmailVerificationRequest`·`handleEmailVerificationConfirm`]**
 
 ### 5.4 검증 기록 **[제안]**
 
@@ -174,6 +186,8 @@ node server/server.js
 ```
 
 4. 기동 로그에 마이그레이션 실패 경고(`... 마이그레이션에 실패했습니다`)가 없는지 확인하고, 사본에서 `GET /api/health` → `{"ok":true}`, 기존 계정 로그인, 아젠다 목록 조회가 동작하는지 확인한다.
+   - PR #4 마이그레이션 확인: 기존 DB에 `users.email_verified_at` 컬럼이 NULL로 추가되고(no grandfathering — 기존 `role='master'`도 값이 비어 마스터 권한이 해제됨), `agenda_proposals.proposer_id`의 NOT NULL 제약이 nullable로 바뀌어 기존 행이 보존됩니다. 사본 기동 후 `PRAGMA table_info(users)`·`PRAGMA table_info(agenda_proposals)`와 `SELECT id, role, email_verified_at FROM users WHERE role='master'`로 확인한다. **[사실: `server/server.js` 기동 마이그레이션]**
+   - 리허설 사본에서도 `MASTER_EMAIL` 계정 재인증(또는 `node server/promote-master.mjs --email <MASTER_EMAIL> --yes`)을 실행해 마스터 기능(`GET /api/master/members` 200)이 복구되는지 확인한다. **[제안]**
 5. (선택) 서버 기동 없이 레거시 `users.trial_started_at` 컬럼만 단독으로 확인·추가해야 할 때는 통합 보조 스크립트를 **사본 경로에만** 실행한다. 실패하면 트랜잭션을 롤백하고 종료 코드 1로 끝난다. **[사실: `migrate-database.mjs`]**
 
 ```powershell
@@ -197,8 +211,10 @@ node migrate-database.mjs "C:\path\to\staging\coffeehouse.db"
 - [ ] 백업 폴더가 git 추적 대상이 아님을 확인
 - [ ] `DATA_ENCRYPTION_KEY`를 고정된 환경변수로 주입하고 백업본과 분리 보관함(미설정 시 `coffeehouse.db.encryption-key` 파일을 DB와 함께 백업; 키 분실 시 이메일·닉네임 복호화 불가)
 - [ ] DB 백업은 서버 중단 후 복사(또는 `VACUUM INTO`)로 수행했고 `-wal`/`-shm`·키 파일 누락이 없음
-- [ ] `MASTER_EMAIL` 설정 및 `ALLOW_MASTER_SIGNUP`이 마스터 계정 생성 후 꺼져 있음
-- [ ] `SMTP_*`·`PUBLIC_BASE_URL` 설정 시 비밀번호 재설정 메일 1건이 실제 도착하고 링크가 동작함
+- [ ] `MASTER_EMAIL` 설정 및 `ALLOW_MASTER_SIGNUP`이 마스터 계정 인증 후 꺼져 있음
+- [ ] `SMTP_*`·`PUBLIC_BASE_URL` 설정 시 비밀번호 재설정 메일 1건과 마스터 이메일 인증 메일 1건이 실제 도착하고 링크가 동작함
+- [ ] 배포 순서(§2.4) 준수: SMTP 설정 확인 → 마스터 계정 이메일 재인증(또는 SMTP 미설정 시 `node server/promote-master.mjs --email <MASTER_EMAIL>` 수동 승격) → 서비스 공개, 공개 후 `GET /api/master/members` 200 확인
+- [ ] no grandfathering: 기존 `role='master'` 계정이 `email_verified_at IS NULL`인 채 남지 않음(재인증 또는 수동 승격 완료)
 - [ ] `NODE_ENV=production`·`DEV_ECHO_RESET_LINK` 미설정 확인
 - [ ] 테스트 계정 비밀번호를 운영 기록에 남기지 않음
 - [ ] 토큰 교체·폐기 담당자와 시점을 운영 규칙으로 기록 (값은 기록하지 않음)

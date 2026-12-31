@@ -321,6 +321,16 @@
     </div>
   </section>
 
+  <!-- 이메일 인증 (메일 링크 #verify-email=... 로 도착) -->
+  <section class="view" id="view-verify-email" aria-labelledby="verify-email-title" hidden>
+    <div class="container container--narrow">
+      <h2 class="section__title opens" id="verify-email-title" tabindex="-1">이메일 인증</h2>
+      <p class="status-message" id="verify-email-status" role="status" aria-live="polite"></p>
+      <p class="form-error" id="verify-email-error" role="alert"></p>
+      <p class="field-hint"><button type="button" class="btn btn--ghost btn--small" id="verify-email-to-home-btn">첫 화면으로 돌아가기</button></p>
+    </div>
+  </section>
+
   <!-- 내가 댓글 단 아젠다 전체 -->
   <section class="view" id="view-my-comments" aria-labelledby="my-comments-title" hidden>
     <div class="container">
@@ -444,6 +454,15 @@
         <p class="status-message" id="trial-status" role="status" aria-live="polite"></p>
       </div>
 
+      <!-- 마스터 이메일 인증 (승격 대상 계정이 아직 인증하지 않은 경우) -->
+      <div class="well" id="verify-email-well" hidden>
+        <h3 class="well__title">마스터 이메일 인증</h3>
+        <p class="field-hint">마스터 계정으로 승격하려면 이메일 인증이 필요합니다. 받은 인증 메일의 링크를 열어 인증을 완료해 주세요. 링크는 30분 동안 유효합니다.</p>
+        <button type="button" class="btn btn--secondary" id="verify-email-resend-btn">인증 메일 다시 보내기</button>
+        <p class="form-error" id="verify-email-resend-error" role="alert"></p>
+        <p class="status-message" id="verify-email-resend-status" role="status" aria-live="polite"></p>
+      </div>
+
       <!-- 마스터 전용: 회원 목록과 멤버십/비밀번호 관리 -->
       <div class="well" id="master-well" hidden>
         <h3 class="well__title">회원 관리 (마스터 전용)</h3>
@@ -529,6 +548,6 @@
   </div>
 </footer>
 
-<script src="app.js?v=20261231"></script>
+<script src="app.js?v=20261231b"></script>
 </body>
 </html>

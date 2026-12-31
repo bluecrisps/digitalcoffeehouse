@@ -2,7 +2,7 @@
 // Smoke test: 임시 DB와 임시 포트로 서버를 띄워 API 계약을 검증합니다.
 // 검증 결과를 PASS/FAIL로 출력하고, 실패가 있으면 종료 코드 1로 끝납니다.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1297,8 +1297,10 @@ async function main() {
   }
 
   {
-    // 마스터: 회원 목록에서 이메일·닉네임 확인, 멤버십 시간 조정, 고객 비밀번호 리셋
+    // 마스터 승격(이메일 인증, PR #4): 가입만으로는 role='user' — 인증 확인 후에만 마스터가 됩니다.
+    const { DatabaseSync } = await import("node:sqlite");
     const master = new Client(baseUrl);
+    const smtpStart = smtpReceived.length;
     const masterReg = await master.post("/api/auth/register", {
       email: "master-smoke@example.com",
       password: "master-12",
@@ -1307,6 +1309,27 @@ async function main() {
       privacyConsent: true,
       birthDate: "1990-01-01",
     });
+    const preVerifyMembers = await master.get("/api/master/members");
+    const verifyMail = smtpReceived
+      .slice(smtpStart)
+      .map((m) => String(m))
+      .find((m) => m.includes("#verify-email=")) || "";
+    const verifyToken = verifyMail.match(/#verify-email=([A-Za-z0-9_-]+)/)?.[1] || "";
+    check(
+      "master verification (1): MASTER_EMAIL signup is role='user', not master until verified",
+      masterReg.status === 201 &&
+        masterReg.json?.user?.role === "user" &&
+        masterReg.json?.user?.isMaster === false &&
+        masterReg.json?.user?.emailVerified === false &&
+        masterReg.json?.user?.masterVerificationPending === true &&
+        masterReg.json?.emailVerification?.requested === true &&
+        masterReg.json?.emailVerification?.sent === true &&
+        preVerifyMembers.status === 403 &&
+        !!verifyToken &&
+        verifyMail.includes("마스터 이메일 인증"),
+      `reg=${masterReg.status} role=${masterReg.json?.user?.role} isMaster=${masterReg.json?.user?.isMaster} pending=${masterReg.json?.user?.masterVerificationPending} members=${preVerifyMembers.status} token=${!!verifyToken} body=${masterReg.text.slice(0, 300)}`
+    );
+
     const target = new Client(baseUrl);
     await target.post("/api/auth/register", {
       email: `masttarget-${Date.now()}@example.com`,
@@ -1316,6 +1339,8 @@ async function main() {
       privacyConsent: true,
       birthDate: "1995-05-05",
     });
+    const confirm = await guest.post("/api/auth/verify-email/confirm", { token: verifyToken });
+    const masterMe = await master.get("/api/auth/me");
     const members = await master.get("/api/master/members");
     const found = (members.json?.members || []).find((m) => (m.nickname || "").includes("마스터대상"));
     const targetId = found?.id;
@@ -1330,13 +1355,57 @@ async function main() {
       ? await guest.post("/api/auth/login", { email: found.email, password: "reset-12" })
       : { status: 0, json: {} };
     const resetMaster = await master.post(`/api/master/members/${masterReg.json?.user?.id}/reset-password`, { newPassword: "hack-123" });
+    const masterDb = new DatabaseSync(dbPath);
+    masterDb.exec("PRAGMA busy_timeout = 5000;");
+    const masterRow = masterDb.prepare("SELECT role, email_verified_at FROM users WHERE id = ?").get(masterReg.json?.user?.id);
+    const masterTokRow = masterDb.prepare("SELECT purpose, used_at, attempts FROM email_verifications WHERE user_id = ?").get(masterReg.json?.user?.id);
+    masterDb.close();
     check(
-      "master: sees member email/nickname, adjusts membership hours, resets customer password only",
-      masterReg.status === 201 && masterReg.json?.user?.isMaster === true &&
+      "master verification (2): confirm promotes to master, sets email_verified_at, master endpoints succeed",
+      confirm.status === 200 &&
+        confirm.json?.user?.isMaster === true &&
+        confirm.json?.user?.role === "master" &&
+        confirm.json?.user?.emailVerified === true &&
+        masterMe.json?.user?.isMaster === true &&
+        masterRow?.role === "master" &&
+        typeof masterRow?.email_verified_at === "string" && masterRow.email_verified_at.length > 0 &&
+        masterTokRow?.purpose === "master_promotion" && typeof masterTokRow?.used_at === "string" &&
         members.status === 200 && !!found && !!found.email && denied.status === 403 &&
         adjusted.status === 200 && adjusted.json?.user?.membershipStatus === "trial" &&
         reset.status === 200 && relogin.status === 200 && resetMaster.status === 400,
-      `master=${masterReg.json?.user?.role} members=${members.status} denied=${denied.status} adjusted=${adjusted.status}/${adjusted.json?.user?.membershipStatus} reset=${reset.status} relogin=${relogin.status} resetMaster=${resetMaster.status}`
+      `confirm=${confirm.status} master=${confirm.json?.user?.role} meMaster=${masterMe.json?.user?.isMaster} row=${JSON.stringify(masterRow)} members=${members.status} denied=${denied.status} adjusted=${adjusted.status}/${adjusted.json?.user?.membershipStatus} reset=${reset.status} relogin=${relogin.status} resetMaster=${resetMaster.status}`
+    );
+    const reuseConfirm = await guest.post("/api/auth/verify-email/confirm", { token: verifyToken });
+    check(
+      "master verification (4): reused token is rejected",
+      reuseConfirm.status === 400,
+      `reuse=${reuseConfirm.status} body=${reuseConfirm.text.slice(0, 200)}`
+    );
+  }
+
+  {
+    // no grandfathering: 기존 role='master' 행이라도 email_verified_at이 NULL이면 마스터 권한이 없습니다.
+    const { DatabaseSync } = await import("node:sqlite");
+    const ngDb = new DatabaseSync(dbPath);
+    ngDb.exec("PRAGMA busy_timeout = 5000;");
+    const masterUser = ngDb.prepare("SELECT id FROM users WHERE email_verified_at IS NOT NULL AND role = 'master'").get();
+    ngDb.prepare("UPDATE users SET role = 'master', email_verified_at = NULL WHERE id = ?").run(masterUser.id);
+    ngDb.close();
+    const masterClient = new Client(baseUrl);
+    const loginAgain = await masterClient.post("/api/auth/login", { email: "master-smoke@example.com", password: "master-12" });
+    const ngMe = await masterClient.get("/api/auth/me");
+    const ngMembers = await masterClient.get("/api/master/members");
+    const ngProposals = await masterClient.get("/api/master/agenda-proposals");
+    check(
+      "master no grandfathering: role='master' row with email_verified_at NULL has no master access",
+      loginAgain.status === 200 &&
+        loginAgain.json?.user?.isMaster === false &&
+        loginAgain.json?.user?.role === "user" &&
+        loginAgain.json?.user?.masterVerificationPending === true &&
+        ngMe.json?.user?.isMaster === false &&
+        ngMembers.status === 403 &&
+        ngProposals.status === 403,
+      `login=${loginAgain.status} isMaster=${loginAgain.json?.user?.isMaster} role=${loginAgain.json?.user?.role} pending=${loginAgain.json?.user?.masterVerificationPending} me=${ngMe.json?.user?.isMaster} members=${ngMembers.status} proposals=${ngProposals.status}`
     );
   }
 
@@ -1415,6 +1484,26 @@ async function main() {
         nonexistentReq.status === 200 &&
         nonexistentReq.text === req.text,
       `reqKeys=${reqKeys} leaked=${leakedFields.join(",")} reqBody=${(req.text || "").slice(0, 200)} nonexistent=${nonexistentReq.status}/${(nonexistentReq.text || "").slice(0, 200)}`
+    );
+  }
+
+  {
+    // (8) 비밀번호 재설정 요청 레이트 리밋: 같은 이메일 시간당 3회, 4번째는 429 (이메일 폭탄 차단)
+    const limitEmail = `resetlimit-${Date.now()}@example.com`;
+    const limitStatuses = [];
+    for (let i = 0; i < 4; i++) {
+      const r = await guest.post("/api/auth/password-reset/request", { email: limitEmail });
+      limitStatuses.push(r.status);
+    }
+    const otherEmailAfterLimit = await guest.post("/api/auth/password-reset/request", {
+      email: `afterlimit-${Date.now()}@example.com`,
+    });
+    check(
+      "password reset rate limit: 3 requests per email per hour, 4th returns 429",
+      limitStatuses.slice(0, 3).every((s) => s === 200) &&
+        limitStatuses[3] === 429 &&
+        otherEmailAfterLimit.status === 200,
+      `statuses=${limitStatuses.join(",")} other=${otherEmailAfterLimit.status}`
     );
   }
 
@@ -1572,6 +1661,88 @@ async function main() {
         leftReports === 0 && anonymizedReports >= 1 &&
         reReg.status === 201 && reReg.json?.user?.email === reportEmail,
       `reg=${reportReg.status} report=${reportMade.status} withdraw=${reportWithdraw.status} notnull=${reportColInfo?.notnull} left=${leftReports} anonymized=${anonymizedReports} reReg=${reReg.status}`
+    );
+  }
+
+  {
+    // (6) 마스터 승격 대상이 아닌 계정은 재요청(403)도, 토큰을 심어도 확인(400)도 승격되지 않습니다.
+    //      확인 실패 5회 시 토큰이 무효화(attempts >= 5, used_at 기록)되는지도 함께 봅니다.
+    const { DatabaseSync } = await import("node:sqlite");
+    const cryptoMod = await import("node:crypto");
+    const normal = new Client(baseUrl);
+    const normalEmail = `nonmaster-${Date.now()}@example.com`;
+    const normalReg = await normal.post("/api/auth/register", {
+      email: normalEmail,
+      password: "nonmaster-12",
+      nickname: "일반회원 테스터",
+      termsConsent: true,
+      privacyConsent: true,
+      birthDate: "1992-02-02",
+    });
+    const normalResend = await normal.post("/api/auth/verify-email/request", {});
+    const plantedToken = `planted-${cryptoMod.randomBytes(16).toString("base64url")}`;
+    const plantedHash = cryptoMod.createHash("sha256").update(plantedToken).digest("hex");
+    const nonMasterDb = new DatabaseSync(dbPath);
+    nonMasterDb.exec("PRAGMA busy_timeout = 5000;");
+    nonMasterDb
+      .prepare(
+        "INSERT INTO email_verifications (token_hash, user_id, purpose, created_at, expires_at, used_at, attempts) VALUES (?, ?, 'master_promotion', ?, ?, NULL, 0)"
+      )
+      .run(plantedHash, normalReg.json?.user?.id, new Date().toISOString(), new Date(Date.now() + 30 * 60 * 1000).toISOString());
+    nonMasterDb.close();
+    const plantedStatuses = [];
+    for (let i = 0; i < 6; i++) {
+      const r = await guest.post("/api/auth/verify-email/confirm", { token: plantedToken });
+      plantedStatuses.push(r.status);
+    }
+    const afterPlantDb = new DatabaseSync(dbPath);
+    afterPlantDb.exec("PRAGMA busy_timeout = 5000;");
+    const normalRow = afterPlantDb.prepare("SELECT role, email_verified_at FROM users WHERE id = ?").get(normalReg.json?.user?.id);
+    const plantedRow = afterPlantDb.prepare("SELECT attempts, used_at FROM email_verifications WHERE token_hash = ?").get(plantedHash);
+    afterPlantDb.close();
+    const normalMembers = await normal.get("/api/master/members");
+    check(
+      "master promotion: non-MASTER_EMAIL account cannot be promoted (resend 403; planted token 400 x6, attempts invalidated at 5)",
+      normalReg.status === 201 &&
+        normalResend.status === 403 &&
+        plantedStatuses.every((s) => s === 400) &&
+        normalRow?.role === "user" && !normalRow?.email_verified_at &&
+        plantedRow && plantedRow.attempts === 5 && !!plantedRow.used_at &&
+        normalMembers.status === 403,
+      `reg=${normalReg.status} resend=${normalResend.status} confirms=${plantedStatuses.join(",")} role=${normalRow?.role} verified=${normalRow?.email_verified_at} attempts=${plantedRow?.attempts} used=${plantedRow?.used_at} members=${normalMembers.status}`
+    );
+  }
+
+  {
+    // (9) 탈퇴 시 어젠다 제안의 proposer_id도 NULL로 익명화됩니다. (인스팅트 #1312 비차단 메모, PR #4)
+    const { DatabaseSync } = await import("node:sqlite");
+    const wp = new Client(baseUrl);
+    const wpEmail = `withdrawproposal-${Date.now()}@example.com`;
+    const wpReg = await wp.post("/api/auth/register", {
+      email: wpEmail,
+      password: "withdrawproposal-12",
+      nickname: "제안탈퇴 테스터",
+      termsConsent: true,
+      privacyConsent: true,
+      birthDate: "1993-03-03",
+    });
+    const wpCreated = await wp.post("/api/users/me/agenda-proposals", {
+      title: "탈퇴 익명화 테스트 제안",
+      question: "탈퇴하면 제안자의 연결이 NULL로 익명화되는지 확인하는 발제질문입니다.",
+    });
+    const wpProposalId = wpCreated.json?.proposal?.id;
+    const wpWithdraw = await wp.post("/api/users/me/withdraw", { password: "withdrawproposal-12" });
+    const wpDb = new DatabaseSync(dbPath);
+    wpDb.exec("PRAGMA busy_timeout = 5000;");
+    const wpRow = wpDb.prepare("SELECT proposer_id, title, status FROM agenda_proposals WHERE id = ?").get(wpProposalId);
+    const wpCol = wpDb.prepare("PRAGMA table_info(agenda_proposals)").all().find((c) => c.name === "proposer_id");
+    wpDb.close();
+    check(
+      "withdrawal: agenda_proposals.proposer_id set to NULL (anonymous) while proposal is preserved",
+      wpReg.status === 201 && wpCreated.status === 201 && wpWithdraw.status === 200 &&
+        wpRow && wpRow.proposer_id === null && wpRow.title === "탈퇴 익명화 테스트 제안" &&
+        wpCol && wpCol.notnull === 0,
+      `reg=${wpReg.status} created=${wpCreated.status} withdraw=${wpWithdraw.status} row=${JSON.stringify(wpRow)} notnull=${wpCol?.notnull}`
     );
   }
 
@@ -1863,6 +2034,407 @@ async function main() {
     );
 
     await trialHash.stop();
+  }
+
+  // --- PR #4: 이메일 인증 기반 마스터 승격 토큰 흐름(만료·재사용·재요청 무효화·3회/시간) ---
+  {
+    const { DatabaseSync } = await import("node:sqlite");
+    const cryptoMod = await import("node:crypto");
+    const sha256 = (v) => cryptoMod.createHash("sha256").update(v).digest("hex");
+    const verifyFlow = await startExtraServer("verifyflow", {
+      NODE_ENV: "test",
+      DEV_ECHO_RESET_LINK: "true",
+      ALLOW_MASTER_SIGNUP: "true",
+      MASTER_EMAIL: "master-verify@example.com",
+      SMTP_HOST: "",
+      SMTP_FROM: "",
+      SMTP_USER: "",
+      SMTP_PASS: "",
+    });
+    const vGuest = new Client(verifyFlow.base);
+    const vMaster = new Client(verifyFlow.base);
+    const tokenFromPath = (pathValue) =>
+      String(pathValue || "").match(/#verify-email=([A-Za-z0-9_-]+)/)?.[1] || "";
+    const vReg = await vMaster.post("/api/auth/register", {
+      email: "master-verify@example.com",
+      password: "master-verify-12",
+      nickname: "인증흐름 테스터",
+      termsConsent: true,
+      privacyConsent: true,
+      birthDate: "1990-01-01",
+    });
+    const vToken0 = tokenFromPath(vReg.json?.verifyEmailPath);
+    const vPreMembers = await vMaster.get("/api/master/members");
+    check(
+      "master verification (1): MASTER_EMAIL signup with SMTP off succeeds, issues token, starts role='user' not master",
+      verifyFlow.healthy && vReg.status === 201 &&
+        vReg.json?.user?.role === "user" &&
+        vReg.json?.user?.isMaster === false &&
+        vReg.json?.user?.emailVerified === false &&
+        vReg.json?.user?.masterVerificationPending === true &&
+        vReg.json?.emailVerification?.requested === true &&
+        vReg.json?.emailVerification?.sent === false &&
+        !!vToken0 && vPreMembers.status === 403,
+      `healthy=${verifyFlow.healthy} reg=${vReg.status} role=${vReg.json?.user?.role} isMaster=${vReg.json?.user?.isMaster} pending=${vReg.json?.user?.masterVerificationPending} token=${!!vToken0} members=${vPreMembers.status} body=${vReg.text.slice(0, 300)}`
+    );
+
+    // (3) 만료 토큰 거부 + 알 수 없는 토큰 거부: 토큰의 expires_at을 과거로 돌린 뒤 확인
+    const vDb = new DatabaseSync(verifyFlow.dbPath);
+    vDb.exec("PRAGMA busy_timeout = 5000;");
+    vDb.prepare("UPDATE email_verifications SET expires_at = ? WHERE token_hash = ?")
+      .run("2000-01-01T00:00:00.000Z", sha256(vToken0));
+    vDb.close();
+    const vBad = await vGuest.post("/api/auth/verify-email/confirm", { token: "not-a-real-token" });
+    const vExpired = await vGuest.post("/api/auth/verify-email/confirm", { token: vToken0 });
+    check(
+      "master verification (3): expired token is rejected (and unknown token rejected)",
+      vBad.status === 400 && vExpired.status === 400,
+      `bad=${vBad.status} expired=${vExpired.status} body=${vExpired.text.slice(0, 200)}`
+    );
+
+    // (5) 재요청(3회/시간): 이전 미사용 토큰 무효화, 4번째는 429
+    const vR1 = await vMaster.post("/api/auth/verify-email/request", {});
+    const vT1 = tokenFromPath(vR1.json?.verifyEmailPath);
+    const vR2 = await vMaster.post("/api/auth/verify-email/request", {});
+    const vT2 = tokenFromPath(vR2.json?.verifyEmailPath);
+    const vInvalidated = await vGuest.post("/api/auth/verify-email/confirm", { token: vT1 });
+    const vR3 = await vMaster.post("/api/auth/verify-email/request", {});
+    const vT3 = tokenFromPath(vR3.json?.verifyEmailPath);
+    const vR4 = await vMaster.post("/api/auth/verify-email/request", {});
+    check(
+      "master verification (5): resend invalidates previous unused token and enforces 3/hour rate limit",
+      vR1.status === 200 && !!vT1 && vT1 !== vToken0 &&
+        vR2.status === 200 && !!vT2 && vT2 !== vT1 &&
+        vInvalidated.status === 400 &&
+        vR3.status === 200 && !!vT3 && vT3 !== vT2 &&
+        vR4.status === 429,
+      `r1=${vR1.status} r2=${vR2.status} invalidated=${vInvalidated.status} r3=${vR3.status} r4=${vR4.status} tokens=${!!vT1}/${!!vT2}/${!!vT3}`
+    );
+
+    // (2) 확인 성공 → role='master', email_verified_at 기록, 마스터 API 성공
+    const vConfirm = await vGuest.post("/api/auth/verify-email/confirm", { token: vT3 });
+    const vMe = await vMaster.get("/api/auth/me");
+    const vMembers = await vMaster.get("/api/master/members");
+    const vAfterDb = new DatabaseSync(verifyFlow.dbPath);
+    vAfterDb.exec("PRAGMA busy_timeout = 5000;");
+    const vRow = vAfterDb.prepare("SELECT role, email_verified_at FROM users WHERE id = ?").get(vReg.json?.user?.id);
+    const vTokRow = vAfterDb.prepare("SELECT used_at, purpose, attempts FROM email_verifications WHERE token_hash = ?").get(sha256(vT3));
+    vAfterDb.close();
+    const vLog = verifyFlow.getLog();
+    check(
+      "master verification (2): confirm promotes to master, sets email_verified_at, master endpoints succeed",
+      vConfirm.status === 200 &&
+        vConfirm.json?.user?.isMaster === true &&
+        vConfirm.json?.user?.role === "master" &&
+        vConfirm.json?.user?.emailVerified === true &&
+        vConfirm.json?.user?.masterVerificationPending === false &&
+        vMe.json?.user?.isMaster === true &&
+        vMembers.status === 200 &&
+        vRow?.role === "master" && typeof vRow?.email_verified_at === "string" && vRow.email_verified_at.length > 0 &&
+        vTokRow?.purpose === "master_promotion" && typeof vTokRow?.used_at === "string" &&
+        vLog.includes("[verify-email]") && vLog.includes("/#verify-email="),
+      `confirm=${vConfirm.status} role=${vConfirm.json?.user?.role} meMaster=${vMe.json?.user?.isMaster} members=${vMembers.status} row=${JSON.stringify(vRow)} tok=${JSON.stringify(vTokRow)} logEcho=${vLog.includes("[verify-email]")}`
+    );
+
+    // (4) 이미 사용한 토큰 재사용 거부
+    const vReuse = await vGuest.post("/api/auth/verify-email/confirm", { token: vT3 });
+    check(
+      "master verification (4): reused token is rejected",
+      vReuse.status === 400,
+      `reuse=${vReuse.status} body=${vReuse.text.slice(0, 200)}`
+    );
+
+    const vNoAuth = await vGuest.post("/api/auth/verify-email/request", {});
+    const vVerifiedResend = await vMaster.post("/api/auth/verify-email/request", {});
+    check(
+      "master verification: resend requires login (401) and rejects an already-verified account (409)",
+      vNoAuth.status === 401 && vVerifiedResend.status === 409,
+      `noAuth=${vNoAuth.status} verifiedResend=${vVerifiedResend.status}`
+    );
+
+    // (8-b) 비밀번호 재설정 요청 IP 버킷: 시간당 10회(서로 다른 이메일 포함) 초과 시 429
+    const resetA = `rl-a-${Date.now()}@example.com`;
+    const resetFirst = [];
+    for (let i = 0; i < 4; i++) {
+      const r = await vGuest.post("/api/auth/password-reset/request", { email: resetA });
+      resetFirst.push(r.status);
+    }
+    const resetOthers = [];
+    for (let i = 0; i < 8; i++) {
+      const r = await vGuest.post("/api/auth/password-reset/request", { email: `rl-other-${i}-${Date.now()}@example.com` });
+      resetOthers.push(r.status);
+    }
+    check(
+      "password reset rate limit: per-email 3/hour and per-IP 10/hour buckets both block with 429",
+      resetFirst.slice(0, 3).every((s) => s === 200) && resetFirst[3] === 429 &&
+        resetOthers.slice(0, 7).every((s) => s === 200) && resetOthers[7] === 429,
+      `first=${resetFirst.join(",")} others=${resetOthers.join(",")}`
+    );
+
+    await verifyFlow.stop();
+  }
+
+  // --- PR #4: 운영(production) SMTP 미설정 시 토큰 비노출 + promote-master.mjs 수동 승격 CLI ---
+  {
+    const { DatabaseSync } = await import("node:sqlite");
+    const verifyProd = await startExtraServer("verifyprod", {
+      NODE_ENV: "production",
+      DEV_ECHO_RESET_LINK: "true",
+      ALLOW_MASTER_SIGNUP: "true",
+      MASTER_EMAIL: "master-prod-verify@example.com",
+      SMTP_HOST: "",
+      SMTP_FROM: "",
+      SMTP_USER: "",
+      SMTP_PASS: "",
+    });
+    const pClient = new Client(verifyProd.base);
+    const pEmail = "master-prod-verify@example.com";
+    const pPassword = "prod-verify-12";
+    const pReg = await pClient.post("/api/auth/register", {
+      email: pEmail,
+      password: pPassword,
+      nickname: "운영 인증 테스터",
+      termsConsent: true,
+      privacyConsent: true,
+      birthDate: "1991-01-01",
+    });
+    const pResend = await pClient.post("/api/auth/verify-email/request", {});
+    await new Promise((r) => setTimeout(r, 250));
+    const pLog = verifyProd.getLog();
+    const pDb = new DatabaseSync(verifyProd.dbPath);
+    pDb.exec("PRAGMA busy_timeout = 5000;");
+    const pRows = pDb
+      .prepare("SELECT token_hash, purpose, used_at, created_at, expires_at FROM email_verifications WHERE user_id = ?")
+      .all(pReg.json?.user?.id);
+    pDb.close();
+    const pRegKeys = Object.keys(pReg.json || {});
+    const pResendKeys = Object.keys(pResend.json || {}).sort().join(",");
+    const pTtlMin = pRows[0]
+      ? Math.round((new Date(pRows[0].expires_at).getTime() - new Date(pRows[0].created_at).getTime()) / 60000)
+      : -1;
+    check(
+      "master verification in production: SMTP unconfigured keeps signup 201 + pending, no token in response or log, hash stored only",
+      verifyProd.healthy && pReg.status === 201 &&
+        pReg.json?.user?.role === "user" && pReg.json?.user?.isMaster === false && pReg.json?.user?.masterVerificationPending === true &&
+        pReg.json?.emailVerification?.requested === true && pReg.json?.emailVerification?.sent === false &&
+        !pRegKeys.includes("verifyEmailPath") &&
+        !pReg.text.includes("#verify-email=") &&
+        pResend.status === 200 && pResendKeys === "message,ok" &&
+        pRows.length === 1 && pRows[0].purpose === "master_promotion" &&
+        /^[0-9a-f]{64}$/.test(pRows[0].token_hash || "") && pRows[0].used_at === null &&
+        pTtlMin === 30 &&
+        !pLog.includes("#verify-email=") && !pLog.includes(pEmail) &&
+        pLog.includes("인증 메일을 발송하지 못했습니다"),
+      `reg=${pReg.status} resend=${pResend.status} keys=${pResendKeys} rows=${pRows.length} ttlMin=${pTtlMin} logLeak=${pLog.includes("#verify-email=") || pLog.includes(pEmail)} body=${pReg.text.slice(0, 200)}`
+    );
+
+    // promote-master.mjs: 확인 입력 없이(--yes 없음) 중단 → non-MASTER_EMAIL 거부 → --yes 승격
+    const scriptPath = path.join(SERVER_DIR, "promote-master.mjs");
+    const scriptEnv = {
+      ...process.env,
+      DATABASE_PATH: verifyProd.dbPath,
+      DATA_ENCRYPTION_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+      MASTER_EMAIL: pEmail,
+    };
+    const noConfirm = spawnSync(process.execPath, [scriptPath, "--email", pEmail], {
+      cwd: PROJECT_ROOT,
+      env: scriptEnv,
+      input: "no\n",
+      encoding: "utf8",
+    });
+    const dbAfterNo = new DatabaseSync(verifyProd.dbPath);
+    dbAfterNo.exec("PRAGMA busy_timeout = 5000;");
+    const rowAfterNo = dbAfterNo.prepare("SELECT role, email_verified_at FROM users WHERE id = ?").get(pReg.json?.user?.id);
+    dbAfterNo.close();
+    check(
+      "promote-master.mjs: interactive confirmation other than 'yes' aborts without changes (exit 1)",
+      noConfirm.status === 1 && rowAfterNo?.role === "user" && rowAfterNo?.email_verified_at === null,
+      `status=${noConfirm.status} row=${JSON.stringify(rowAfterNo)} stdout=${(noConfirm.stdout || "").slice(-200)} stderr=${(noConfirm.stderr || "").slice(-200)}`
+    );
+
+    const rejectOther = spawnSync(process.execPath, [scriptPath, "--email", "not-master@example.com", "--yes"], {
+      cwd: PROJECT_ROOT,
+      env: scriptEnv,
+      encoding: "utf8",
+    });
+    check(
+      "promote-master.mjs: rejects an email that does not match MASTER_EMAIL (exit 1)",
+      rejectOther.status === 1 && /MASTER_EMAIL/.test(String(rejectOther.stderr || "")),
+      `status=${rejectOther.status} stderr=${(rejectOther.stderr || "").slice(-300)}`
+    );
+
+    const promote = spawnSync(process.execPath, [scriptPath, "--email", pEmail, "--yes"], {
+      cwd: PROJECT_ROOT,
+      env: scriptEnv,
+      encoding: "utf8",
+    });
+    const pLogin = new Client(verifyProd.base);
+    const pLoginRes = await pLogin.post("/api/auth/login", { email: pEmail, password: pPassword });
+    const pMembers = await pLogin.get("/api/master/members");
+    const pDbAfter = new DatabaseSync(verifyProd.dbPath);
+    pDbAfter.exec("PRAGMA busy_timeout = 5000;");
+    const pRowAfter = pDbAfter.prepare("SELECT role, email_verified_at FROM users WHERE id = ?").get(pReg.json?.user?.id);
+    const pTokAfter = pDbAfter.prepare("SELECT used_at FROM email_verifications WHERE user_id = ?").get(pReg.json?.user?.id);
+    pDbAfter.close();
+    check(
+      "promote-master.mjs --email ... --yes promotes matching unverified MASTER_EMAIL account and master endpoints succeed",
+      promote.status === 0 &&
+        String(promote.stdout || "").includes(String(pReg.json?.user?.id || "__missing__")) &&
+        pRowAfter?.role === "master" && typeof pRowAfter?.email_verified_at === "string" && pRowAfter.email_verified_at.length > 0 &&
+        pTokAfter?.used_at !== null &&
+        pLoginRes.status === 200 && pLoginRes.json?.user?.isMaster === true && pMembers.status === 200,
+      `status=${promote.status} row=${JSON.stringify(pRowAfter)} tok=${JSON.stringify(pTokAfter)} login=${pLoginRes.status}/${pLoginRes.json?.user?.isMaster} members=${pMembers.status} stderr=${(promote.stderr || "").slice(-300)}`
+    );
+
+    await verifyProd.stop();
+  }
+
+  // --- PR #4: 레거시 DB(이메일 인증 컬럼·agenda_proposals NOT NULL 이전) 마이그레이션 + no grandfathering ---
+  {
+    const { DatabaseSync } = await import("node:sqlite");
+    const cryptoMod = await import("node:crypto");
+    const legacyMasterSetup = (file) => {
+      const legacyDb = new DatabaseSync(file);
+      legacyDb.exec(`CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        email_enc TEXT,
+        email_hash TEXT,
+        nickname TEXT NOT NULL,
+        nickname_enc TEXT,
+        nickname_hash TEXT,
+        password_hash TEXT NOT NULL,
+        nontong_consent INTEGER NOT NULL DEFAULT 0,
+        nontong_consented_at TEXT,
+        terms_consented_at TEXT,
+        privacy_consented_at TEXT,
+        trial_started_at TEXT,
+        trial_ends_at TEXT,
+        membership_status TEXT NOT NULL DEFAULT 'free',
+        paid_until TEXT,
+        role TEXT NOT NULL DEFAULT 'user',
+        birth_date TEXT,
+        withdrawn_at TEXT,
+        applied_at TEXT,
+        nickname_changed_at TEXT,
+        nickname_change_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      )`);
+      legacyDb
+        .prepare("INSERT INTO users (id, email, nickname, password_hash, role, created_at) VALUES (?, ?, ?, ?, 'master', ?)")
+        .run("legacy-master-1", "legacy-master@example.com", "기존 마스터", "legacy-unused-hash", "2026-01-01T00:00:00.000Z");
+      legacyDb
+        .prepare("INSERT INTO users (id, email, nickname, password_hash, role, created_at) VALUES (?, ?, ?, ?, 'user', ?)")
+        .run("legacy-other-1", "other-user@example.com", "기존 일반회원", "legacy-unused-hash", "2026-01-01T00:00:00.000Z");
+      legacyDb.exec(`CREATE TABLE agenda_proposals (
+        id TEXT PRIMARY KEY,
+        proposer_id TEXT NOT NULL REFERENCES users(id),
+        title TEXT NOT NULL,
+        question TEXT NOT NULL,
+        context TEXT,
+        restriction TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        reject_reason TEXT,
+        reviewed_by TEXT,
+        reviewed_at TEXT,
+        agenda_key TEXT,
+        created_at TEXT NOT NULL
+      )`);
+      legacyDb
+        .prepare("INSERT INTO agenda_proposals (id, proposer_id, title, question, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)")
+        .run("legacy-proposal-1", "legacy-master-1", "기존 제안", "기존 발제질문입니다.", "2026-01-01T00:00:00.000Z");
+      legacyDb.close();
+    };
+    const legacyMaster = await startExtraServer(
+      "legacymaster",
+      {
+        NODE_ENV: "production",
+        DEV_ECHO_RESET_LINK: "true",
+        ALLOW_MASTER_SIGNUP: "",
+        MASTER_EMAIL: "legacy-master@example.com",
+        SMTP_HOST: "",
+        SMTP_FROM: "",
+        SMTP_USER: "",
+        SMTP_PASS: "",
+      },
+      legacyMasterSetup
+    );
+    const lmDb = new DatabaseSync(legacyMaster.dbPath);
+    lmDb.exec("PRAGMA busy_timeout = 5000;");
+    const lmUserCol = lmDb.prepare("PRAGMA table_info(users)").all().find((c) => c.name === "email_verified_at");
+    const lmMasterRow = lmDb.prepare("SELECT id, role, email_verified_at, email_enc FROM users WHERE id = ?").get("legacy-master-1");
+    const lmPropCol = lmDb.prepare("PRAGMA table_info(agenda_proposals)").all().find((c) => c.name === "proposer_id");
+    const lmPropRow = lmDb.prepare("SELECT id, proposer_id, title FROM agenda_proposals WHERE id = ?").get("legacy-proposal-1");
+    // 세션을 직접 넣어 기존 role='master' 계정으로 요청합니다.
+    const lmToken = "legacy-master-session-token-1";
+    lmDb
+      .prepare("INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)")
+      .run(
+        cryptoMod.createHash("sha256").update(lmToken).digest("hex"),
+        "legacy-master-1",
+        new Date().toISOString(),
+        new Date(Date.now() + 3600000).toISOString()
+      );
+    lmDb.close();
+    const lmClient = new Client(legacyMaster.base);
+    lmClient.cookie = `coffeehouse_session=${lmToken}`;
+    const lmDenied = await lmClient.get("/api/master/members");
+    const lmMe = await lmClient.get("/api/auth/me");
+    check(
+      "no grandfathering: legacy role='master' row with email_verified_at NULL has no master access after migration",
+      legacyMaster.healthy && lmUserCol && lmUserCol.notnull === 0 &&
+        lmMasterRow?.role === "master" && lmMasterRow?.email_verified_at === null &&
+        String(lmMasterRow?.email_enc || "").startsWith("enc:v1:") &&
+        lmDenied.status === 403 &&
+        lmMe.json?.user?.isMaster === false && lmMe.json?.user?.role === "user" &&
+        lmMe.json?.user?.masterVerificationPending === true,
+      `healthy=${legacyMaster.healthy} col=${!!lmUserCol} row=${JSON.stringify(lmMasterRow && { role: lmMasterRow.role, verified: lmMasterRow.email_verified_at, enc: String(lmMasterRow.email_enc || "").slice(0, 7) })} denied=${lmDenied.status} me=${JSON.stringify(lmMe.json?.user && { isMaster: lmMe.json.user.isMaster, role: lmMe.json.user.role, pending: lmMe.json.user.masterVerificationPending })}`
+    );
+    check(
+      "migration: legacy agenda_proposals.proposer_id NOT NULL becomes nullable and keeps existing rows",
+      lmPropCol && lmPropCol.notnull === 0 &&
+        lmPropRow && lmPropRow.proposer_id === "legacy-master-1" && lmPropRow.title === "기존 제안",
+      `notnull=${lmPropCol?.notnull} row=${JSON.stringify(lmPropRow)}`
+    );
+
+    // 운영+SMTP 미설정+DEV_ECHO_RESET_LINK=true: 재요청 응답·로그에 토큰·이메일 비노출
+    const lmResend = await lmClient.post("/api/auth/verify-email/request", {});
+    await new Promise((r) => setTimeout(r, 250));
+    const lmLog = legacyMaster.getLog();
+    const lmResendKeys = Object.keys(lmResend.json || {}).sort().join(",");
+    const lmCheckDb = new DatabaseSync(legacyMaster.dbPath);
+    lmCheckDb.exec("PRAGMA busy_timeout = 5000;");
+    const lmTokRow = lmCheckDb
+      .prepare("SELECT token_hash, purpose, used_at FROM email_verifications WHERE user_id = ?")
+      .get("legacy-master-1");
+    lmCheckDb.close();
+    check(
+      "verify email in production: SMTP off resend returns generic 200, no token or email in response or log",
+      lmResend.status === 200 && lmResendKeys === "message,ok" &&
+        !lmResend.text.includes("#verify-email=") &&
+        !lmLog.includes("#verify-email=") && !lmLog.includes("legacy-master@example.com") &&
+        lmLog.includes("인증 메일을 발송하지 못했습니다") &&
+        lmTokRow?.purpose === "master_promotion" &&
+        /^[0-9a-f]{64}$/.test(lmTokRow?.token_hash || "") && lmTokRow?.used_at === null,
+      `resend=${lmResend.status} keys=${lmResendKeys} logLeak=${lmLog.includes("#verify-email=") || lmLog.includes("legacy-master@example.com")} tok=${JSON.stringify(lmTokRow)}`
+    );
+
+    // 문서에 적은 운영자 수동 승격 SQL: UPDATE users SET role='master', email_verified_at=... WHERE id=...
+    const lmManualDb = new DatabaseSync(legacyMaster.dbPath);
+    lmManualDb.exec("PRAGMA busy_timeout = 5000;");
+    lmManualDb
+      .prepare("UPDATE users SET role = 'master', email_verified_at = ? WHERE id = ?")
+      .run("2026-12-31T00:00:00.000Z", "legacy-master-1");
+    lmManualDb.close();
+    const lmAfterMembers = await lmClient.get("/api/master/members");
+    const lmAfterMe = await lmClient.get("/api/auth/me");
+    check(
+      "operator manual promotion SQL (SMTP unconfigured): UPDATE users role + email_verified_at restores master access",
+      lmAfterMembers.status === 200 && lmAfterMe.json?.user?.isMaster === true && lmAfterMe.json?.user?.role === "master",
+      `members=${lmAfterMembers.status} isMaster=${lmAfterMe.json?.user?.isMaster} role=${lmAfterMe.json?.user?.role}`
+    );
+
+    await legacyMaster.stop();
   }
 
 }

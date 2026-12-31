@@ -39,18 +39,18 @@ npm test
 | `DATA_ENCRYPTION_KEY` | 미설정 | 이메일·닉네임 암호화(AES-256-GCM)와 해시(HMAC-SHA256)에 쓰는 32바이트 키(hex 64자 또는 base64 32바이트). **운영에서는 고정된 값을 환경변수로 주입하는 것을 강력히 권장**합니다. 미설정 시 로컬 개발용으로 DB 옆 `coffeehouse.db.encryption-key` 파일의 키를 읽거나 새로 만듭니다. 이 키를 잃으면 암호화된 이메일·닉네임을 복호화할 수 없습니다. |
 | `ADMIN_TOKEN` | 미설정 | 운영자 숨김 API용 토큰. 미설정 시 숨김 API는 `503`을 반환합니다. 강한 무작위 값을 사용하고 클라이언트 코드나 문서에 노출하지 마세요. |
 | `COOKIE_SECURE` | 미설정 | `true`일 때만 세션 쿠키에 Secure 속성을 붙입니다. HTTPS 배포 시 반드시 `true`로 설정하세요. 로컬 HTTP 개발 시 미설정(기본값)으로 둡니다. |
-| `MASTER_EMAIL` | 미설정 | 마스터 계정 이메일(소문자 정규화). 미설정 시 마스터 기능이 꺼집니다. 마스터는 로그인 세션으로 인증합니다. |
-| `ALLOW_MASTER_SIGNUP` | 미설정(`false`) | `true`이고 `MASTER_EMAIL`과 같은 이메일로 가입할 때만 가입 시 `role='master'`를 부여합니다. 마스터 계정을 만든 뒤에는 끄세요. |
-| `SMTP_HOST` / `SMTP_FROM` | 미설정 | 둘 다 있을 때만 비밀번호 재설정 메일을 실제로 발송합니다. 없으면 발송하지 않고 계정 존재 여부와 무관한 공통 안내만 반환합니다. |
+| `MASTER_EMAIL` | 미설정 | 마스터 계정 이메일(소문자 정규화). 미설정 시 마스터 기능이 꺼집니다. 마스터는 로그인 세션으로 인증하며, `role='master'`·현재 `MASTER_EMAIL` 일치·`email_verified_at` 존재를 모두 만족해야 합니다. |
+| `ALLOW_MASTER_SIGNUP` | 미설정(`false`) | `true`이고 `MASTER_EMAIL`과 같은 이메일로 가입할 때 **마스터 승격용 이메일 인증 토큰을 발급**합니다. 가입 시 `role`은 항상 `user`이며, 이메일 인증(`POST /api/auth/verify-email/confirm`)을 완료해야 `role='master'`가 됩니다. 마스터 계정을 인증한 뒤에는 끄세요. |
+| `SMTP_HOST` / `SMTP_FROM` | 미설정 | 둘 다 있을 때만 비밀번호 재설정 메일과 마스터 이메일 인증 메일을 실제로 발송합니다. 없으면 발송하지 않고 인증은 대기 상태로 남습니다(비밀번호 재설정은 계정 존재 여부와 무관한 공통 안내만 반환). |
 | `SMTP_PORT` | `587` | SMTP 포트 |
 | `SMTP_SECURE` | 미설정(`false`) | `true`이거나 포트가 `465`이면 TLS로 바로 연결합니다. 아니고 서버가 STARTTLS를 지원하면 STARTTLS로 업그레이드합니다. |
 | `SMTP_USER` / `SMTP_PASS` | 미설정 | SMTP 인증 정보 |
 | `MAIL_FROM_NAME` | `디지털 커피하우스` | 발신자 표시 이름 |
-| `PUBLIC_BASE_URL` | 미설정 | 비밀번호 재설정 링크 앞에 붙일 공개 주소. 미설정 시 `/reset-password?token=...` 상대 경로를 사용합니다. |
+| `PUBLIC_BASE_URL` | 미설정 | 비밀번호 재설정 링크(`/reset-password?token=...`)와 마스터 이메일 인증 링크(`/#verify-email=...`) 앞에 붙일 공개 주소. 미설정 시 상대 경로를 사용합니다. |
 | `TRIAL_HASH_PEPPER` | 미설정 | 무료체험 반복 지급 방지용 이메일 HMAC 전용 pepper. 미설정 시 `DATA_ENCRYPTION_KEY`를 재사용합니다. 운영에서는 DB와 별도 보관을 권장합니다. |
 | `TRIAL_HASH_RETENTION_DAYS` | `180` | 무료체험 해시(`trial_redemption_hashes`) 보관 기간(일). 1~730 범위로 보정합니다. |
-| `NODE_ENV` | 미설정 | `production`이면 개발용 재설정 링크 에코(`DEV_ECHO_RESET_LINK`)를 항상 끕니다. |
-| `DEV_ECHO_RESET_LINK` | 미설정(`false`) | 개발/테스트 전용. `true`이고 `NODE_ENV`가 `production`이 아니면 비밀번호 재설정 링크를 응답과 서버 로그에서 확인할 수 있습니다. 운영에서는 켜지 마세요. |
+| `NODE_ENV` | 미설정 | `production`이면 개발용 재설정·인증 링크 에코(`DEV_ECHO_RESET_LINK`)를 항상 끕니다. |
+| `DEV_ECHO_RESET_LINK` | 미설정(`false`) | 개발/테스트 전용. `true`이고 `NODE_ENV`가 `production`이 아니면 비밀번호 재설정 링크와 이메일 인증 링크(`/#verify-email=...`)를 응답과 서버 로그에서 확인할 수 있습니다. 운영에서는 켜지 마세요. |
 
 ## 핵심 규칙
 
@@ -75,13 +75,15 @@ npm test
 | 메서드 | 경로 | 설명 |
 | --- | --- | --- |
 | GET | `/api/health` | 서버 상태 확인 |
-| POST | `/api/auth/register` | 회원가입. 이용약관 동의(`termsConsent===true`)와 개인정보 수집·이용 동의(`privacyConsent===true`)를 각각 필수로 받으며, 하나라도 빠지거나 `false`면 400입니다. 논총 2차활용 동의(`nontongConsent`)는 별도 선택 동의로 분리합니다. 동의 시각은 `terms_consented_at`·`privacy_consented_at`·`nontong_consented_at`에 기록합니다. 생년월일(`birthDate`, YYYY-MM-DD)은 필수이며, 만 14세가 되는 생일부터 가입을 허용합니다(누락 400, 그 전날까지 403). `MASTER_EMAIL`·`ALLOW_MASTER_SIGNUP` 조건을 만족하면 `role='master'`로 가입합니다. |
+| POST | `/api/auth/register` | 회원가입. 이용약관 동의(`termsConsent===true`)와 개인정보 수집·이용 동의(`privacyConsent===true`)를 각각 필수로 받으며, 하나라도 빠지거나 `false`면 400입니다. 논총 2차활용 동의(`nontongConsent`)는 별도 선택 동의로 분리합니다. 동의 시각은 `terms_consented_at`·`privacy_consented_at`·`nontong_consented_at`에 기록합니다. 생년월일(`birthDate`, YYYY-MM-DD)은 필수이며, 만 14세가 되는 생일부터 가입을 허용합니다(누락 400, 그 전날까지 403). `role`은 항상 `user`이고, `MASTER_EMAIL`·`ALLOW_MASTER_SIGNUP` 조건을 만족하면 마스터 승격용 이메일 인증 토큰을 발급해 인증 메일을 보냅니다(응답의 `emailVerification.requested`·`sent`, SMTP 미설정이어도 가입은 성공하고 인증은 대기). |
 | POST | `/api/auth/login` | 로그인. HttpOnly 세션 쿠키를 발급합니다. 같은 IP·이메일로 5회 실패하면 3시간 동안 잠깁니다(429). |
 | POST | `/api/auth/logout` | 로그아웃 |
 | GET | `/api/auth/me` | 현재 로그인 사용자 확인 |
 | POST | `/api/auth/nickname/check` | 닉네임 중복 조회 |
-| POST | `/api/auth/password-reset/request` | 비밀번호 재설정 링크 요청. 계정 존재 여부와 무관한 공통 안내를 반환합니다. |
+| POST | `/api/auth/password-reset/request` | 비밀번호 재설정 링크 요청. 계정 존재 여부와 무관한 공통 안내를 반환합니다. 이메일 기준 시간당 3회·IP 기준 시간당 10회 제한(초과 시 429, 메모리 기반이라 재시작 시 초기화). |
 | POST | `/api/auth/password-reset/confirm` | 재설정 토큰으로 새 비밀번호 설정. 해당 계정의 기존 세션을 모두 해제합니다. |
+| POST | `/api/auth/verify-email/request` | 마스터 승격 인증 메일 재요청(로그인 필요, `MASTER_EMAIL` 계정만; 그 외 403, 이미 인증됨 409). 시간당 계정·IP 각 3회(초과 시 429, 메모리 기반). 새 토큰을 발급하며 이전 미사용 토큰은 무효화합니다. |
+| POST | `/api/auth/verify-email/confirm` | 본문 `{ token }`(GET 쿼리 아님)으로 이메일 인증 토큰 확인. 30분 만료·1회용·실패 5회 시 무효화. 성공 시 한 트랜잭션에서 `used_at`·`users.email_verified_at` 기록 + `role='master'` 승격. |
 | GET | `/api/master/members` | 마스터 전용 회원 목록(이메일·닉네임 포함) |
 | PATCH | `/api/master/members/:userId/membership` | 마스터 전용 멤버십 상태·기간 조정 |
 | POST | `/api/master/members/:userId/reset-password` | 마스터 전용 회원 비밀번호 리셋(마스터·탈퇴 계정 제외, 기존 세션 해제) |
@@ -93,7 +95,7 @@ npm test
 | GET | `/api/users/me/posts` | 탈퇴 전 본인 사색·대댓글 목록. |
 | GET | `/api/users/me/commented-agendas` | 본인이 대댓글을 단 아젠다 목록. |
 | GET/POST | `/api/users/me/agenda-proposals` | 내 어젠다 제안 목록 조회 / 어젠다 제안(로그인 회원, 마스터 승인 시 게시). |
-| POST | `/api/users/me/withdraw` | 회원 탈퇴. 비밀번호 확인 후 선택한 본인 글은 파기하고(타인 대댓글은 보존), 나머지는 익명(`탈퇴한 회원`)으로 보존합니다. 신청·신고·닉네임 이력·이벤트의 식별정보도 함께 익명화합니다. |
+| POST | `/api/users/me/withdraw` | 회원 탈퇴. 비밀번호 확인 후 선택한 본인 글은 파기하고(타인 대댓글은 보존), 나머지는 익명(`탈퇴한 회원`)으로 보존합니다. 신청·신고·어젠다 제안(`agenda_proposals.proposer_id = NULL`)·닉네임 이력·이벤트·이메일 인증 토큰의 식별정보도 함께 익명화·정리합니다. |
 | GET | `/api/agendas` | 아젠다 목록(제목·발제질문·`minAge`·`restriction`·`adultEligibleBirthYear`·`category`). |
 | GET | `/api/agendas/:agendaKey` | 아젠다 상세. 베일 상태와 연령 제한에 따라 본문 반환 여부를 서버가 결정합니다(`age_restricted` 사유 포함). |
 | POST | `/api/agendas/:agendaKey/reflections` | 내 사색 제출(아젠다당 1개). 성인 제한 아젠다(part1)는 한국 청소년보호법 기준으로 만 19세가 되는 해의 1월 1일부터 접근할 수 있습니다. |
@@ -112,12 +114,25 @@ npm test
 
 ### 마스터 역할과 관리자 숨김의 구분
 
-- **마스터**: `MASTER_EMAIL`과 같은 이메일이면서 `role='master'`인 계정입니다. 가입만으로는 부여되지 않으며, `ALLOW_MASTER_SIGNUP=true`일 때 `MASTER_EMAIL`과 같은 이메일로 가입해야 `role='master'`가 부여됩니다. 마스터는 로그인 세션으로 인증하고 회원 목록 조회, 멤버십 기간 조정, 회원 비밀번호 리셋(마스터 계정·탈퇴 계정 제외), 어젠다 제안 검토를 할 수 있습니다. `MASTER_EMAIL`을 설정하지 않으면 마스터 기능은 꺼집니다.
+- **마스터**: 세 조건을 모두 만족하는 계정입니다 — ① `role='master'` ② 현재 `MASTER_EMAIL`과 이메일 일치 ③ `email_verified_at` 존재(이메일 인증 완료). 가입 시 `role`은 항상 `user`이며, 가입만으로는 마스터가 되지 않습니다. 마스터는 로그인 세션으로 인증하고 회원 목록 조회, 멤버십 기간 조정, 회원 비밀번호 리셋(마스터 계정·탈퇴 계정 제외), 어젠다 제안 검토를 할 수 있습니다. `MASTER_EMAIL`을 설정하지 않으면 마스터 기능은 꺼집니다.
 - **관리자 숨김 API**: 마스터와 별개로 `ADMIN_TOKEN`을 `X-Admin-Token` 헤더로 검증합니다. 미설정 시 `503`, 잘못된 토큰은 `401`입니다.
+
+### 마스터 승격(이메일 인증)
+
+- **배포 순서**: SMTP 설정 확인 → 마스터 계정 이메일 재인증(또는 SMTP 미설정 시 `server/promote-master.mjs` 수동 승격) → 서비스 공개. 자세한 절차와 체크리스트는 `pm/DEPLOYMENT-RUNBOOK.md` §2.4·§8에 있다.
+- **가입 시**: `ALLOW_MASTER_SIGNUP=true`이고 정규화한 이메일이 `MASTER_EMAIL`과 같으면, 가입 직후 `email_verifications`에 `purpose='master_promotion'` 토큰을 발급하고(평문 토큰은 저장하지 않고 SHA-256 해시만) 인증 메일을 보냅니다. `role`은 여전히 `user`입니다. SMTP가 설정되지 않으면 가입은 성공하고 인증은 대기 상태로 남습니다(운영 응답·로그에 토큰을 남기지 않음).
+- **메일 링크**: `PUBLIC_BASE_URL` + `/#verify-email=<토큰>`. 토큰은 URL 조각(해시)에만 있어 서버 요청·Referer·접근 로그에 남지 않습니다. 프론트(`app.js`)가 조각을 읽어 주소창에서 지운 뒤 `POST /api/auth/verify-email/confirm` 본문 `{ token }`으로 보냅니다.
+- **확인**: 토큰 해시 조회 → 미사용·미만료(30분)·`attempts < 5`·`purpose='master_promotion'`·현재 `MASTER_EMAIL` 일치를 검증한 뒤, 한 트랜잭션에서 `email_verifications.used_at`, `users.email_verified_at`, `users.role='master'`를 기록합니다. 실패는 `attempts`를 1 늘리고 5회에 도달하면 토큰을 무효화합니다.
+- **재요청**: `POST /api/auth/verify-email/request`(로그인한 `MASTER_EMAIL` 계정만). 시간당 계정·IP 각 3회 제한, 새 토큰을 발급하면 같은 계정·용도의 이전 미사용 토큰은 삭제되어 무효화됩니다. 인증이 끝난 계정은 409입니다.
+- **no grandfathering(기존 마스터 예외 없음)**: `users.email_verified_at`은 기존 DB에 컬럼만 추가되고 값을 채우지 않습니다. 따라서 업그레이드 전에 `role='master'`였던 계정도 `email_verified_at IS NULL`이면 마스터 권한이 없으며, 이메일 인증을 다시 완료해야 합니다. MY 화면의 "마스터 이메일 인증" 영역에서 인증 메일을 다시 요청할 수 있습니다.
+- **SMTP 미설정 시 운영자 수동 승격**: 인증 메일을 보낼 수 없으면 운영자가 다음 중 하나로 승격합니다(둘 다 `role='master'` + `email_verified_at=now`를 한 번에 기록).
+  1. `node server/promote-master.mjs --email <MASTER_EMAIL>` — `MASTER_EMAIL`과 일치하는 계정만 대상(불일치·미존재·탈퇴 계정은 종료 코드 1), 대상 `user id`·현재 `role`·`email_verified_at`을 표시하고 `yes` 입력을 요구합니다(테스트·자동화는 `--yes`). DB 경로는 `DATABASE_PATH` → `DB_PATH` → `server/data/coffeehouse.db`, 키는 `DATA_ENCRYPTION_KEY` 또는 `<db>.encryption-key` 파일을 쓰며, 키가 없으면 새로 만들지 않고 실패합니다. 성공 시 미사용 인증 토큰을 정리하고 종료 코드 0.
+  2. 직접 SQL(서버 중단 후 백업본에서 먼저 리허설): `UPDATE users SET role='master', email_verified_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id='<user id>';`
+- **관련 스키마**: `email_verifications(token_hash PK, user_id FK, purpose, created_at, expires_at, used_at, attempts DEFAULT 0)`, `users.email_verified_at`.
 
 ### 비밀번호 재설정(SMTP)
 
-- `POST /api/auth/password-reset/request`는 계정 존재 여부와 무관하게 같은 안내 문구를 반환합니다. 토큰은 30분 동안 유효하고 1회만 사용할 수 있습니다.
+- `POST /api/auth/password-reset/request`는 계정 존재 여부와 무관하게 같은 안내 문구를 반환합니다. 토큰은 30분 동안 유효하고 1회만 사용할 수 있습니다. 요청은 이메일 기준 시간당 3회·IP 기준 시간당 10회로 제한하고 초과 시 429를 반환합니다(이메일 폭탄 차단, 메모리 기반이라 재시작 시 초기화).
 - `SMTP_HOST`와 `SMTP_FROM`이 모두 설정됐을 때만 메일을 발송합니다. 설정이 없으면 발송하지 않으며, 개발·테스트에서 `DEV_ECHO_RESET_LINK=true`(비운영 한정)일 때만 링크를 응답·로그로 확인할 수 있습니다.
 - `POST /api/auth/password-reset/confirm`으로 비밀번호를 바꾸면 해당 계정의 기존 세션이 모두 해제됩니다.
 
@@ -139,7 +154,7 @@ npm test
 ## 데이터와 백업
 
 - 데이터 위치: 기본값 `server/data/coffeehouse.db`(SQLite, WAL 모드). DB 파일이 없으면 시작 시 자동으로 생성합니다. 데이터가 비어 있으면 샘플 사색 글과 대댓글이 함께 들어갑니다.
-- 주요 테이블: `users`, `posts`(사색), `replies`(대댓글), `reports`, `applications`, `sessions`, `events`, `nickname_history`, `password_resets`, `agenda_proposals`, `trial_redemption_hashes`(무료체험 반복 지급 방지용 이메일 일방향 HMAC, 계정 미연결).
+- 주요 테이블: `users`, `posts`(사색), `replies`(대댓글), `reports`, `applications`, `sessions`, `events`, `nickname_history`, `password_resets`, `email_verifications`(마스터 승격 이메일 인증 토큰, SHA-256 해시만), `agenda_proposals`(탈퇴 시 `proposer_id` NULL 익명화), `trial_redemption_hashes`(무료체험 반복 지급 방지용 이메일 일방향 HMAC, 계정 미연결).
 - 개인정보 암호화: 이메일·닉네임은 `DATA_ENCRYPTION_KEY`로 AES-256-GCM 암호화해 저장하고, 조회는 HMAC 해시(`email_hash`, `nickname_hash`)로 합니다. 운영에서 키를 환경변수로 주지 않으면 서버가 DB 옆에 `coffeehouse.db.encryption-key` 파일을 만들어 사용합니다.
 - `.gitignore` 대상: `node_modules/`, `.env`, `server/data/`, `*.db`, `*.db-shm`, `*.db-wal`, `.DS_Store`
 - 백업: DB는 WAL 모드(`PRAGMA journal_mode = WAL`)입니다. **서버가 실행 중일 때 `coffeehouse.db` 파일만 복사하면 최근 커밋이 빠지거나 `-wal`과 어긋날 수 있습니다.** 안전한 백업은 ① 서버를 중단한 뒤 `coffeehouse.db`(+ 있으면 `coffeehouse.db-wal`·`coffeehouse.db-shm`)를 복사하거나, ② `VACUUM INTO`로 일관된 사본 하나를 만드는 것입니다. 또한 `DATA_ENCRYPTION_KEY`(미설정 시 DB 옆 `coffeehouse.db.encryption-key` 파일)가 없으면 백업본의 이메일·닉네임을 복호화할 수 없으므로 키 파일을 DB와 함께 보관하고, 운영에서는 고정된 `DATA_ENCRYPTION_KEY` 환경변수 사용을 강력히 권장합니다.
@@ -171,13 +186,14 @@ npm test
 
 ```text
 digital-coffeehouse-mvp/
-  index.html            랜딩, 아젠다 상세, 회원가입, 비밀번호 재설정, 무료체험 신청 화면
+  index.html            랜딩, 아젠다 상세, 회원가입, 비밀번호 재설정, 이메일 인증, 무료체험 신청 화면
   styles.css            스타일
   app.js                서버 API 연동 클라이언트
   migrate-database.mjs  레거시 DB용 trial_started_at 컬럼 보조 스크립트(원본은 server/server.js)
   server/
     server.js           Node.js 빌트인 API 서버(베일 게이트·연령 제한·스키마 마이그레이션 포함)
     nickname-policy.js  닉네임 정책 모듈
+    promote-master.mjs  마스터 수동 승격 보조 스크립트(SMTP 미설정·비상 시, `--email <MASTER_EMAIL> [--yes]`)
     smoke-test.mjs      npm test 스모크 테스트
   .github/workflows/
     ci.yml              (미커밋) CI 템플릿 — PR #2 본문에 수록, GitHub 웹에서 수동 추가 전까지 자동 실행 안 됨
