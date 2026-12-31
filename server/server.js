@@ -87,6 +87,19 @@ const IS_PRODUCTION = String(process.env.NODE_ENV || "").trim().toLowerCase() ==
 // DEV_ECHO_RESET_LINK=true 이고 NODE_ENV !== production 일 때만 동작합니다.
 const DEV_ECHO_RESET_LINK =
   String(process.env.DEV_ECHO_RESET_LINK || "").trim() === "true" && !IS_PRODUCTION;
+// 이메일 인증(마스터 승격) 토큰 정책 (2026-12-31, PR #4)
+// - 토큰 유효 30분, 1회용, 같은 계정의 새 발급은 이전 미사용 토큰을 무효화합니다.
+// - 확인 실패가 5회에 도달하면 토큰을 무효화합니다.
+const EMAIL_VERIFY_PURPOSE_MASTER = "master_promotion";
+const EMAIL_VERIFY_TTL_MS = 30 * 60 * 1000;
+const EMAIL_VERIFY_MAX_ATTEMPTS = 5;
+// 인증 메일 재요청 레이트 리밋: 계정·IP 각 시간당 3회.
+const EMAIL_VERIFY_RESEND_WINDOW_MS = 60 * 60 * 1000;
+const EMAIL_VERIFY_RESEND_MAX = 3;
+// 비밀번호 재설정 요청 레이트 리밋(이메일 폭탄 차단): 시간당 이메일 3회 / IP 10회.
+const PASSWORD_RESET_RATE_WINDOW_MS = 60 * 60 * 1000;
+const PASSWORD_RESET_EMAIL_MAX = 3;
+const PASSWORD_RESET_IP_MAX = 10;
 // 개인정보 암호화 키 (이메일·닉네임). 32바이트 hex(64자) 또는 base64 32바이트를 지원합니다.
 // 미설정 시 로컬 개발용으로 DB 파일 옆 .encryption-key 파일에서 읽거나 새로 생성합니다.
 // 운영에서는 반드시 환경변수로 주입하고, 키를 잃으면 암호화된 이메일을 복호화할 수 없습니다.
@@ -268,6 +281,7 @@ CREATE TABLE IF NOT EXISTS users (
   membership_status TEXT NOT NULL DEFAULT 'free',
   paid_until TEXT,
   role TEXT NOT NULL DEFAULT 'user',
+  email_verified_at TEXT,
   birth_date TEXT,
   withdrawn_at TEXT,
   applied_at TEXT,
@@ -357,9 +371,22 @@ CREATE TABLE IF NOT EXISTS password_resets (
 );
 CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets(user_id);
 
+-- 이메일 인증(마스터 승격) 토큰 (2026-12-31, PR #4). 평문 토큰은 저장하지 않고 SHA-256 해시만 둡니다.
+CREATE TABLE IF NOT EXISTS email_verifications (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  purpose TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_email_verifications_user_purpose
+  ON email_verifications(user_id, purpose);
+
 CREATE TABLE IF NOT EXISTS agenda_proposals (
   id TEXT PRIMARY KEY,
-  proposer_id TEXT NOT NULL REFERENCES users(id),
+  proposer_id TEXT REFERENCES users(id),
   title TEXT NOT NULL,
   question TEXT NOT NULL,
   context TEXT,
@@ -402,6 +429,11 @@ if (!existingUserColumns.has("birth_date")) {
 // 개인정보 수집·이용 동의 시각 (2026-12-31, PR #3). 기존 DB는 컬럼만 추가하고 과거 가입자 값은 NULL로 둡니다.
 if (!existingUserColumns.has("privacy_consented_at")) {
   db.exec("ALTER TABLE users ADD COLUMN privacy_consented_at TEXT");
+}
+// 이메일 인증 시각 (2026-12-31, PR #4). 기존 DB는 컬럼만 추가하고 값을 채우지 않습니다.
+// 기존 role='master' 계정도 email_verified_at이 NULL이면 마스터 권한이 없습니다(no grandfathering).
+if (!existingUserColumns.has("email_verified_at")) {
+  db.exec("ALTER TABLE users ADD COLUMN email_verified_at TEXT");
 }
 if (!existingUserColumns.has("withdrawn_at")) {
   db.exec("ALTER TABLE users ADD COLUMN withdrawn_at TEXT");
@@ -447,6 +479,7 @@ try {
         membership_status TEXT NOT NULL DEFAULT 'free',
         paid_until TEXT,
         role TEXT NOT NULL DEFAULT 'user',
+        email_verified_at TEXT,
         birth_date TEXT,
         withdrawn_at TEXT,
         applied_at TEXT,
@@ -506,6 +539,50 @@ try {
   }
 } catch (err) {
   console.warn(`reports.reporter_id 스키마 마이그레이션에 실패했습니다: ${err.message}`);
+}
+// 구 스키마의 agenda_proposals.proposer_id NOT NULL을 nullable로 맞춥니다. (탈퇴 시 제안자 연결을 NULL로 익명화, 2026-12-31 PR #4)
+// 신규 DB는 위 스키마가 이미 nullable입니다. SQLite는 컬럼 제약 변경을 지원하지 않으므로 테이블을 재생성해 옮깁니다.
+try {
+  const proposalCol = db.prepare("PRAGMA table_info(agenda_proposals)").all().find((c) => c.name === "proposer_id");
+  if (proposalCol && proposalCol.notnull) {
+    const proposalCols = db.prepare("PRAGMA table_info(agenda_proposals)").all().map((c) => c.name);
+    const proposalColList = proposalCols.join(", ");
+    // reports 마이그레이션과 같은 이유로 트랜잭션 밖에서 FK를 끄고, finally에서 복구합니다.
+    db.exec("PRAGMA legacy_alter_table = ON");
+    db.exec("PRAGMA foreign_keys = OFF");
+    db.exec("BEGIN");
+    try {
+      db.exec(`CREATE TABLE agenda_proposals_new (
+        id TEXT PRIMARY KEY,
+        proposer_id TEXT REFERENCES users(id),
+        title TEXT NOT NULL,
+        question TEXT NOT NULL,
+        context TEXT,
+        restriction TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        reject_reason TEXT,
+        reviewed_by TEXT,
+        reviewed_at TEXT,
+        agenda_key TEXT,
+        created_at TEXT NOT NULL
+      )`);
+      db.exec(`INSERT INTO agenda_proposals_new (${proposalColList}) SELECT ${proposalColList} FROM agenda_proposals`);
+      db.exec("ALTER TABLE agenda_proposals RENAME TO agenda_proposals_old_notnull");
+      db.exec("ALTER TABLE agenda_proposals_new RENAME TO agenda_proposals");
+      db.exec("DROP TABLE agenda_proposals_old_notnull");
+      db.exec("COMMIT");
+    } catch (err) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw err;
+    } finally {
+      try { db.exec("PRAGMA foreign_keys = ON"); } catch {}
+      try { db.exec("PRAGMA legacy_alter_table = OFF"); } catch {}
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS idx_agenda_proposals_status_created ON agenda_proposals(status, created_at)");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_agenda_proposals_proposer_created ON agenda_proposals(proposer_id, created_at)");
+  }
+} catch (err) {
+  console.warn(`agenda_proposals.proposer_id 스키마 마이그레이션에 실패했습니다: ${err.message}`);
 }
 // 무료체험 1회 규칙: trial_started_at은 실제 신청 시점에만 기록합니다.
 // 과거 가입 시 자동 기록된 값 중, 체험을 한 번도 시작하지 않은 회원(무료 상태·신청 이력 없음)은 NULL로 되돌립니다.
@@ -707,7 +784,8 @@ const q = {
   deleteSessionsForUser: db.prepare("DELETE FROM sessions WHERE user_id = ?"),
   withdrawUser: db.prepare(
     `UPDATE users SET email = ?, email_enc = ?, email_hash = NULL, nickname = ?, nickname_enc = ?, nickname_hash = ?, password_hash = ?, nontong_consent = 0,
-       nontong_consented_at = NULL, birth_date = NULL, trial_started_at = NULL, trial_ends_at = NULL, membership_status = 'free', paid_until = NULL, withdrawn_at = ?
+       nontong_consented_at = NULL, birth_date = NULL, trial_started_at = NULL, trial_ends_at = NULL, membership_status = 'free', paid_until = NULL,
+       role = 'user', email_verified_at = NULL, withdrawn_at = ?
      WHERE id = ?`
   ),
   markApplied: db.prepare("UPDATE users SET applied_at = ?, trial_started_at = ?, trial_ends_at = ?, membership_status = ? WHERE id = ?"),
@@ -791,8 +869,18 @@ function logEvent(type, userId, detail) {
 
 function isMasterUser(row) {
   if (!row || !MASTER_EMAIL) return false;
-  // 가입 시 이메일 일치만으로 마스터가 되지 않도록, role='master'이면서 MASTER_EMAIL과 일치할 때만 인정합니다.
+  // 마스터는 세 조건을 모두 만족해야 합니다 (2026-12-31, PR #4):
+  // 1) role='master'  2) 현재 MASTER_EMAIL과 일치  3) 이메일 인증 완료(email_verified_at 있음)
+  // 기존 role='master' 계정도 email_verified_at이 NULL이면 마스터가 아닙니다(no grandfathering).
   if (row.role !== "master") return false;
+  if (!row.email_verified_at) return false;
+  const email = readEmail(row);
+  return !!email && String(email).trim().toLowerCase() === MASTER_EMAIL;
+}
+// 마스터 이메일 인증이 아직 끝나지 않은 승격 대상 계정인지 판단합니다(본인 화면 안내용).
+function isMasterVerificationPending(row) {
+  if (!row || !MASTER_EMAIL || row.withdrawn_at) return false;
+  if (row.email_verified_at) return false;
   const email = readEmail(row);
   return !!email && String(email).trim().toLowerCase() === MASTER_EMAIL;
 }
@@ -825,6 +913,8 @@ function toPublicUser(row) {
     paidUntil: membership.paidUntil,
     role: isMasterUser(row) ? "master" : "user",
     isMaster: isMasterUser(row),
+    emailVerified: Boolean(row.email_verified_at),
+    masterVerificationPending: isMasterVerificationPending(row),
     nicknameChangedAt: row.nickname_changed_at || null,
     // 프로필의 논총 동의 상태를 정확히 표시하기 위해 동의 여부를 함께 내려줍니다. (ADV-001-06)
     nontongConsent: !!(row && row.nontong_consent),
@@ -1331,7 +1421,7 @@ seedDatabaseIfEmpty();
 // ---------------------------------------------------------------------------
 // API 핸들러
 // ---------------------------------------------------------------------------
-function handleRegister(req, res, body) {
+async function handleRegister(req, res, body) {
   const email = normalizeEmail(body.email);
   const password = typeof body.password === "string" ? body.password : "";
 
@@ -1422,7 +1512,8 @@ function handleRegister(req, res, body) {
       null,
       MEMBERSHIP_FREE,
       null,
-      MASTER_EMAIL && email === MASTER_EMAIL && ALLOW_MASTER_SIGNUP ? "master" : "user",
+      // role은 항상 'user' — 마스터 승격은 이메일 인증 완료 시에만 이뤄집니다 (2026-12-31, PR #4).
+      "user",
       user.birthDate,
       user.createdAt
     );
@@ -1438,7 +1529,32 @@ function handleRegister(req, res, body) {
 
   const cookie = createSessionCookie(user.id);
   logEvent("signup", user.id, { nontong_consent: nontongConsent });
+  // ALLOW_MASTER_SIGNUP은 가입 시 role 부여가 아니라, MASTER_EMAIL 일치 계정에
+  // 마스터 승격 인증 토큰을 발급할지 여부만 결정합니다. SMTP 미설정이어도 가입은 성공하며 인증은 대기 상태로 남습니다.
+  let verification = null;
+  if (MASTER_EMAIL && email === MASTER_EMAIL && ALLOW_MASTER_SIGNUP) {
+    try {
+      verification = await issueAndSendMasterVerification(user);
+      logEvent("master_verification_requested", user.id, { source: "signup", mailSent: verification.mailSent });
+    } catch (err) {
+      // 인증 토큰 발급·발송 실패가 가입 자체를 실패시키지 않습니다(인증은 대기 상태로 남고 재요청 가능).
+      try { console.warn(`[verify-email] 가입 시 인증 토큰 발급에 실패했습니다: ${err.message}`); } catch {}
+      verification = null;
+    }
+  }
   const responseBody = { user: toPublicUser(q.userById.get(user.id)) };
+  if (verification) {
+    responseBody.emailVerification = {
+      requested: true,
+      sent: verification.mailSent,
+      expiresAt: verification.expiresAt,
+    };
+    // 개발/테스트 전용(비운영 한정): DEV_ECHO_RESET_LINK=true일 때만 링크를 응답으로 확인할 수 있습니다.
+    if (DEV_ECHO_RESET_LINK) {
+      responseBody.verifyEmailPath = verification.verifyPath;
+      responseBody.smtpConfigured = verification.smtpConfigured;
+    }
+  }
   if (nicknameResult.adjusted) {
     responseBody.nicknameAdjusted = true;
     responseBody.notice = NICKNAME_NOTICE;
@@ -1569,7 +1685,8 @@ function smtpCommand(conn, command) {
   });
 }
 
-async function sendPasswordResetEmail(email, resetUrl) {
+// 트랜잭션 메일 공통 발송기 (비밀번호 재설정·이메일 인증). SMTP 미설정 시 발송하지 않고 false를 반환합니다.
+async function sendSmtpEmail(email, subject, bodyLines) {
   if (!SMTP_CONFIGURED) return false;
   const useTls = SMTP_SECURE || SMTP_PORT === 465;
   const socket = useTls
@@ -1627,13 +1744,10 @@ async function sendPasswordResetEmail(email, resetUrl) {
       const body = [
         `From: ${MAIL_FROM_NAME} <${SMTP_FROM}>`,
         `To: ${email}`,
-        "Subject: [디지털 커피하우스] 비밀번호 재설정 링크",
+        `Subject: ${subject}`,
         "Content-Type: text/plain; charset=UTF-8",
         "",
-        "비밀번호 재설정을 요청하셨습니다. 아래 링크를 열어 새 비밀번호를 설정해 주세요.",
-        "링크는 30분 동안만 유효합니다. 본인이 요청하지 않았다면 이 메일을 무시해 주세요.",
-        "",
-        resetUrl,
+        ...bodyLines,
         "",
       ].join("\r\n");
       await new Promise((resolve, reject) => {
@@ -1662,13 +1776,10 @@ async function sendPasswordResetEmail(email, resetUrl) {
     const body = [
       `From: ${MAIL_FROM_NAME} <${SMTP_FROM}>`,
       `To: ${email}`,
-      "Subject: [디지털 커피하우스] 비밀번호 재설정 링크",
+      `Subject: ${subject}`,
       "Content-Type: text/plain; charset=UTF-8",
       "",
-      "비밀번호 재설정을 요청하셨습니다. 아래 링크를 열어 새 비밀번호를 설정해 주세요.",
-      "링크는 30분 동안만 유효합니다. 본인이 요청하지 않았다면 이 메일을 무시해 주세요.",
-      "",
-      resetUrl,
+      ...bodyLines,
       "",
     ].join("\r\n");
     await smtpCommand(socket, body + "\r\n.");
@@ -1680,11 +1791,53 @@ async function sendPasswordResetEmail(email, resetUrl) {
   }
 }
 
+function sendPasswordResetEmail(email, resetUrl) {
+  return sendSmtpEmail(email, "[디지털 커피하우스] 비밀번호 재설정 링크", [
+    "비밀번호 재설정을 요청하셨습니다. 아래 링크를 열어 새 비밀번호를 설정해 주세요.",
+    "링크는 30분 동안만 유효합니다. 본인이 요청하지 않았다면 이 메일을 무시해 주세요.",
+    "",
+    resetUrl,
+  ]);
+}
+
+function sendEmailVerificationEmail(email, verifyUrl) {
+  return sendSmtpEmail(email, "[디지털 커피하우스] 마스터 이메일 인증", [
+    "마스터 계정 승격을 위한 이메일 인증 요청입니다. 아래 링크를 열어 인증을 완료해 주세요.",
+    "링크는 30분 동안만 유효하며 한 번만 사용할 수 있습니다. 본인이 요청하지 않았다면 이 메일을 무시해 주세요.",
+    "",
+    verifyUrl,
+  ]);
+}
+
+// 비밀번호 재설정 요청 레이트 리밋 (이메일 폭탄 차단, 인스팅트 #1280 항목 7)
+// 슬라이딩 윈도우: 시간당 이메일 3회 / IP 10회. 계정 존재 여부와 무관하게 입력 이메일 기준으로 셉니다.
+const passwordResetRequestAttempts = new Map(); // key -> [timestamps]
+
+function checkPasswordResetRequestRateLimit(ip, email) {
+  const now = Date.now();
+  const buckets = [
+    { key: `email:${email}`, max: PASSWORD_RESET_EMAIL_MAX },
+    { key: `ip:${ip}`, max: PASSWORD_RESET_IP_MAX },
+  ];
+  const fresh = buckets.map(({ key }) =>
+    (passwordResetRequestAttempts.get(key) || []).filter((t) => now - t < PASSWORD_RESET_RATE_WINDOW_MS)
+  );
+  if (fresh.some((arr, i) => arr.length >= buckets[i].max)) {
+    throw new HttpError(429, "비밀번호 재설정 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.");
+  }
+  buckets.forEach(({ key }, i) => {
+    fresh[i].push(now);
+    passwordResetRequestAttempts.set(key, fresh[i]);
+  });
+}
+
 async function handlePasswordResetRequest(req, res, body) {
   const email = normalizeEmail(body.email);
   if (!isValidEmail(email)) {
     throw new HttpError(400, "이메일 형식으로 입력해 주세요.");
   }
+  const ip = req.socket.remoteAddress || "unknown";
+  checkPasswordResetRequestRateLimit(ip, email);
   // 계정 존재 여부를 노출하지 않도록, 존재하지 않거나 탈퇴한 계정도 같은 안내를 반환합니다.
   const RESET_REQUEST_MESSAGE = "가입한 이메일이면 비밀번호 재설정 링크를 보냈습니다.";
   const user = q.userByEmail.get(emailHashOf(email), encryptEmail(email));
@@ -1768,6 +1921,162 @@ function handlePasswordResetConfirm(req, res, body) {
   }
   logEvent("password_reset_completed", user.id, {});
   sendJson(res, 200, { ok: true, message: "비밀번호가 변경됐습니다. 새 비밀번호로 로그인해 주세요." });
+}
+
+// ---------------------------------------------------------------------------
+// 이메일 인증 기반 마스터 승격 (2026-12-31, PR #4)
+// - 가입 시 role은 항상 'user'입니다. ALLOW_MASTER_SIGNUP=true이고 이메일이 MASTER_EMAIL과 일치할 때만
+//   purpose='master_promotion' 인증 토큰을 발급해 메일로 보냅니다.
+// - POST /api/auth/verify-email/confirm(본문 { token })에서 토큰을 검증한 뒤
+//   users.email_verified_at을 기록하고 role='master'로 승격합니다.
+// - isMasterUser는 role='master' + MASTER_EMAIL 일치 + email_verified_at 존재를 모두 요구합니다.
+// - 기존 role='master' 계정도 email_verified_at이 NULL이면 마스터 권한이 없습니다(no grandfathering).
+// ---------------------------------------------------------------------------
+const emailVerifyResendAttempts = new Map(); // key -> [timestamps]
+
+function checkEmailVerifyResendRateLimit(ip, userId) {
+  const now = Date.now();
+  const buckets = [
+    { key: `ip:${ip}`, max: EMAIL_VERIFY_RESEND_MAX },
+    { key: `user:${userId}`, max: EMAIL_VERIFY_RESEND_MAX },
+  ];
+  const fresh = buckets.map(({ key }) =>
+    (emailVerifyResendAttempts.get(key) || []).filter((t) => now - t < EMAIL_VERIFY_RESEND_WINDOW_MS)
+  );
+  if (fresh.some((arr, i) => arr.length >= buckets[i].max)) {
+    throw new HttpError(429, "인증 메일 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.");
+  }
+  buckets.forEach(({ key }, i) => {
+    fresh[i].push(now);
+    emailVerifyResendAttempts.set(key, fresh[i]);
+  });
+}
+
+// 새 토큰을 발급하고 같은 계정·용도의 이전 미사용 토큰을 무효화(삭제)합니다.
+function issueEmailVerificationToken(userId, purpose) {
+  const token = crypto.randomBytes(32).toString("base64url");
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + EMAIL_VERIFY_TTL_MS);
+  db.prepare("DELETE FROM email_verifications WHERE user_id = ? AND purpose = ? AND used_at IS NULL").run(userId, purpose);
+  db.prepare(
+    `INSERT INTO email_verifications (token_hash, user_id, purpose, created_at, expires_at, used_at, attempts)
+     VALUES (?, ?, ?, ?, ?, NULL, 0)`
+  ).run(sha256Hex(token), userId, purpose, now.toISOString(), expiresAt.toISOString());
+  return { token, expiresAt: expiresAt.toISOString() };
+}
+
+// 토큰은 URL 조각(#)에 두어 서버 요청·Referer·접근 로그에 남지 않게 하고, 프론트가 읽어 POST 본문으로만 보냅니다.
+function buildEmailVerificationUrl(token) {
+  const publicBase = String(process.env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
+  const verifyPath = `/#verify-email=${token}`;
+  return { verifyPath, verifyUrl: publicBase ? `${publicBase}${verifyPath}` : verifyPath };
+}
+
+// 인증 토큰 발급 + 메일 발송 시도. SMTP 미설정/실패여도 예외를 던지지 않습니다(인증은 대기 상태 유지).
+async function issueAndSendMasterVerification(user) {
+  const { token, expiresAt } = issueEmailVerificationToken(user.id, EMAIL_VERIFY_PURPOSE_MASTER);
+  const email = normalizeEmail(readEmail(user));
+  const { verifyPath, verifyUrl } = buildEmailVerificationUrl(token);
+  let mailSent = false;
+  if (SMTP_CONFIGURED) {
+    try {
+      mailSent = await sendEmailVerificationEmail(email, verifyUrl);
+    } catch (err) {
+      // 오류 메시지에만 의존하고 이메일·토큰은 로그에 남기지 않습니다.
+      try { console.warn(`[verify-email] SMTP 발송 실패: ${err.message}`); } catch {}
+      mailSent = false;
+    }
+  }
+  if (!mailSent) {
+    if (DEV_ECHO_RESET_LINK) {
+      // 개발/테스트 전용 명시적 옵트인(비운영 한정): 로컬 확인용으로만 링크를 남깁니다.
+      try { console.log(`[verify-email] ${email} ${verifyPath} (expires ${expiresAt})`); } catch {}
+    } else if (IS_PRODUCTION) {
+      // 운영에서는 최소한의 비밀값 없는 경고만 남깁니다(이메일·토큰·경로 없음).
+      try { console.warn("[verify-email] 인증 메일을 발송하지 못했습니다. SMTP 설정을 확인하거나 운영자 수동 승격 절차를 따르세요."); } catch {}
+    } else {
+      try { console.warn("[verify-email] 인증 메일이 발송되지 않았습니다. 로컬에서 링크 확인이 필요하면 DEV_ECHO_RESET_LINK=true를 설정하세요."); } catch {}
+    }
+  }
+  return { expiresAt, verifyPath, mailSent, smtpConfigured: SMTP_CONFIGURED };
+}
+
+async function handleEmailVerificationRequest(req, res) {
+  const user = getSessionUser(req);
+  if (!user) throw new HttpError(401, "로그인이 필요합니다.");
+  if (user.withdrawn_at) throw new HttpError(401, "로그인이 필요합니다.");
+  const email = normalizeEmail(readEmail(user));
+  // 마스터 승격 대상(MASTER_EMAIL과 일치하는 계정)이 아니면 토큰을 발급하지 않습니다.
+  if (!MASTER_EMAIL || email !== MASTER_EMAIL) {
+    throw new HttpError(403, "마스터 승격 대상 계정이 아닙니다.");
+  }
+  if (user.email_verified_at) {
+    throw new HttpError(409, "이미 이메일 인증이 완료된 계정입니다.");
+  }
+  const ip = req.socket.remoteAddress || "unknown";
+  checkEmailVerifyResendRateLimit(ip, user.id);
+  const verification = await issueAndSendMasterVerification(user);
+  logEvent("master_verification_requested", user.id, { source: "resend", mailSent: verification.mailSent });
+  const payload = { ok: true, message: "이메일 인증 메일을 보냈습니다. 메일이 오지 않으면 잠시 후 다시 시도해 주세요." };
+  if (DEV_ECHO_RESET_LINK) {
+    payload.verifyEmailPath = verification.verifyPath;
+    payload.expiresAt = verification.expiresAt;
+    payload.mailSent = verification.mailSent;
+    payload.smtpConfigured = verification.smtpConfigured;
+  }
+  sendJson(res, 200, payload);
+}
+
+function handleEmailVerificationConfirm(req, res, body) {
+  const token = typeof body.token === "string" ? body.token.trim() : "";
+  if (!token) throw new HttpError(400, "인증 링크가 올바르지 않습니다.");
+  const tokenHash = sha256Hex(token);
+  const row = db.prepare("SELECT * FROM email_verifications WHERE token_hash = ?").get(tokenHash);
+  const INVALID_MESSAGE = "이메일 인증 링크가 만료됐거나 이미 사용됐습니다. 다시 요청해 주세요.";
+  if (!row) throw new HttpError(400, INVALID_MESSAGE);
+  if (row.used_at) throw new HttpError(400, INVALID_MESSAGE);
+  if ((row.attempts || 0) >= EMAIL_VERIFY_MAX_ATTEMPTS) {
+    db.prepare("UPDATE email_verifications SET used_at = COALESCE(used_at, ?) WHERE token_hash = ?").run(nowIso(), tokenHash);
+    throw new HttpError(400, INVALID_MESSAGE);
+  }
+  // 실패 시 attempts를 1 늘리고, 5회에 도달하면 토큰을 무효화합니다.
+  function fail(message) {
+    db.prepare("UPDATE email_verifications SET attempts = attempts + 1 WHERE token_hash = ?").run(tokenHash);
+    const updated = db.prepare("SELECT attempts FROM email_verifications WHERE token_hash = ?").get(tokenHash);
+    if (updated && updated.attempts >= EMAIL_VERIFY_MAX_ATTEMPTS) {
+      db.prepare("UPDATE email_verifications SET used_at = ? WHERE token_hash = ? AND used_at IS NULL").run(nowIso(), tokenHash);
+    }
+    throw new HttpError(400, message);
+  }
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    fail(INVALID_MESSAGE);
+  }
+  if (row.purpose !== EMAIL_VERIFY_PURPOSE_MASTER) fail(INVALID_MESSAGE);
+  const user = q.userById.get(row.user_id);
+  if (!user || user.withdrawn_at) fail(INVALID_MESSAGE);
+  const userEmail = normalizeEmail(readEmail(user));
+  // 토큰 발급 뒤 MASTER_EMAIL이 바뀐 경우 등: 지금의 MASTER_EMAIL과 일치해야만 승격합니다.
+  if (!MASTER_EMAIL || userEmail !== MASTER_EMAIL) {
+    fail("이메일 인증을 완료할 수 없습니다. 계정의 이메일이 마스터 이메일과 일치하지 않습니다.");
+  }
+  const now = nowIso();
+  db.exec("BEGIN");
+  try {
+    db.prepare("UPDATE email_verifications SET used_at = ? WHERE token_hash = ?").run(now, tokenHash);
+    db.prepare("UPDATE email_verifications SET used_at = ? WHERE user_id = ? AND purpose = ? AND used_at IS NULL AND token_hash != ?")
+      .run(now, user.id, EMAIL_VERIFY_PURPOSE_MASTER, tokenHash);
+    db.prepare("UPDATE users SET email_verified_at = ?, role = 'master' WHERE id = ?").run(now, user.id);
+    db.exec("COMMIT");
+  } catch (err) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw err;
+  }
+  logEvent("master_verified_promoted", user.id, {});
+  sendJson(res, 200, {
+    ok: true,
+    message: "이메일 인증이 완료됐습니다. 마스터 권한이 부여됐습니다.",
+    user: toPublicUser(q.userById.get(user.id)),
+  });
 }
 
 function handleLogout(req, res) {
@@ -2533,6 +2842,9 @@ function handleWithdraw(req, res, body) {
       .run(encryptEmail(`withdrawn-${user.id}@withdrawn.invalid`), encryptEmail(`withdrawn-${user.id}@withdrawn.invalid`), user.id);
     db.prepare("UPDATE reports SET reporter_id = NULL, reason = '' WHERE reporter_id = ?")
       .run(user.id);
+    // 어젠다 제안도 신청·신고·이벤트와 같이 제안자 연결을 NULL로 익명화합니다. (인스팅트 #1312 비차단 메모, PR #4)
+    db.prepare("UPDATE agenda_proposals SET proposer_id = NULL WHERE proposer_id = ?").run(user.id);
+    db.prepare("DELETE FROM email_verifications WHERE user_id = ?").run(user.id);
     db.prepare("DELETE FROM nickname_history WHERE user_id = ?").run(user.id);
     db.prepare("UPDATE events SET user_id = NULL, detail = NULL WHERE user_id = ?").run(user.id);
     q.deleteSessionsForUser.run(user.id);
@@ -2641,6 +2953,8 @@ function matchApiRoute(method, pathname) {
     "/api/auth/nickname/check": ["POST"],
     "/api/auth/password-reset/request": ["POST"],
     "/api/auth/password-reset/confirm": ["POST"],
+    "/api/auth/verify-email/request": ["POST"],
+    "/api/auth/verify-email/confirm": ["POST"],
     "/api/master/members": ["GET"],
     "/api/users/me/nickname": ["PATCH"],
     "/api/users/me/birth-date": ["PATCH"],
@@ -2711,7 +3025,7 @@ async function handleApi(req, res, pathname) {
       sendJson(res, 200, { ok: true });
       return;
     case "/api/auth/register":
-      handleRegister(req, res, body);
+      await handleRegister(req, res, body);
       return;
     case "/api/auth/login":
       handleLogin(req, res, body);
@@ -2726,10 +3040,16 @@ async function handleApi(req, res, pathname) {
       handleCheckNickname(req, res, body);
       return;
     case "/api/auth/password-reset/request":
-      handlePasswordResetRequest(req, res, body);
+      await handlePasswordResetRequest(req, res, body);
       return;
     case "/api/auth/password-reset/confirm":
       handlePasswordResetConfirm(req, res, body);
+      return;
+    case "/api/auth/verify-email/request":
+      await handleEmailVerificationRequest(req, res, body);
+      return;
+    case "/api/auth/verify-email/confirm":
+      handleEmailVerificationConfirm(req, res, body);
       return;
     case "/api/master/members":
       handleMasterMembers(req, res);

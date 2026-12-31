@@ -467,6 +467,7 @@ function renderMySummary() {
   var trialText = $("#trial-status-text");
   var trialBtn = $("#trial-apply-btn");
   var masterWell = $("#master-well");
+  var verifyEmailWell = $("#verify-email-well");
   var nickChangeBtn = $("#my-nickname-change-btn");
   if (!currentUser) {
     if (nick) nick.textContent = "";
@@ -478,6 +479,7 @@ function renderMySummary() {
     if (trialText) trialText.textContent = "로그인 후 MY 페이지에서 무료체험을 신청할 수 있습니다.";
     if (trialBtn) trialBtn.disabled = true;
     if (masterWell) masterWell.hidden = true;
+    if (verifyEmailWell) verifyEmailWell.hidden = true;
     renderNavMembership();
     return;
   }
@@ -503,6 +505,7 @@ function renderMySummary() {
   }
   if (trialBtn) trialBtn.disabled = currentUser.membershipStatus === "trial" || currentUser.membershipStatus === "paid";
   if (masterWell) masterWell.hidden = !currentUser.isMaster;
+  if (verifyEmailWell) verifyEmailWell.hidden = !currentUser.masterVerificationPending;
   renderNavMembership();
 }
 
@@ -577,7 +580,7 @@ function setLandingError(message) {
 // 화면 전환
 // --------------------------------------------------------------------------
 function showView(name) {
-  ["landing", "agenda", "signup", "login", "reset-request", "reset-confirm", "my-comments", "propose", "withdraw", "profile", "guide"].forEach(function (viewName) {
+  ["landing", "agenda", "signup", "login", "reset-request", "reset-confirm", "verify-email", "my-comments", "propose", "withdraw", "profile", "guide"].forEach(function (viewName) {
     var el = $("#view-" + viewName);
     if (el) el.hidden = viewName !== name;
   });
@@ -607,6 +610,10 @@ function showView(name) {
   if (name === "reset-confirm") {
     var confirmTitle = $("#reset-confirm-title");
     if (confirmTitle) confirmTitle.focus({ preventScroll: true });
+  }
+  if (name === "verify-email") {
+    var verifyTitle = $("#verify-email-title");
+    if (verifyTitle) verifyTitle.focus({ preventScroll: true });
   }
   if (name === "withdraw") {
     if (!currentUser) { showAuthView("login"); return; }
@@ -1431,6 +1438,81 @@ function openResetConfirmFromUrl() {
   return true;
 }
 
+// --------------------------------------------------------------------------
+// 이메일 인증(마스터 승격): 메일 링크 #verify-email=<토큰>
+// 토큰은 URL 조각(해시)에만 있고 서버 요청·Referer에 남지 않습니다.
+// 페이지가 읽은 뒤 POST 본문으로 /api/auth/verify-email/confirm 에 보내고, 주소창에서 지웁니다.
+// --------------------------------------------------------------------------
+function bindVerifyEmail() {
+  var homeBtn = $("#verify-email-to-home-btn");
+  if (homeBtn) {
+    homeBtn.addEventListener("click", function () {
+      if (window.history && window.history.replaceState) window.history.replaceState(null, "", "/");
+      else window.location.hash = "";
+      window.location.reload();
+    });
+  }
+  var resendBtn = $("#verify-email-resend-btn");
+  if (resendBtn) {
+    resendBtn.addEventListener("click", function () {
+      var error = $("#verify-email-resend-error");
+      var status = $("#verify-email-resend-status");
+      if (error) error.textContent = "";
+      if (status) status.textContent = "";
+      setBusy(resendBtn, true);
+      api("/api/auth/verify-email/request", { method: "POST", body: {} })
+        .then(function (data) {
+          setBusy(resendBtn, false);
+          if (status) status.textContent = (data && data.message) || "이메일 인증 메일을 보냈습니다.";
+        })
+        .catch(function (err) {
+          setBusy(resendBtn, false);
+          if (isAuthExpired(err)) { handleSessionExpired(); return; }
+          if (error) error.textContent = errorMessage(err);
+        });
+    });
+  }
+}
+
+function openVerifyEmailFromHash() {
+  var hash = String(window.location.hash || "");
+  var prefix = "#verify-email=";
+  if (hash.indexOf(prefix) !== 0) return false;
+  var token = hash.slice(prefix.length);
+  try { token = decodeURIComponent(token); } catch (e) { /* 원문 유지 */ }
+  // 토큰을 주소창·방문 기록에 남기지 않습니다.
+  try {
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+  } catch (e) { /* 무시 */ }
+  var status = $("#verify-email-status");
+  var error = $("#verify-email-error");
+  showView("verify-email");
+  if (!token) {
+    if (error) error.textContent = "인증 링크가 올바르지 않습니다. 다시 요청해 주세요.";
+    return true;
+  }
+  if (status) status.textContent = "이메일 인증을 확인하는 중입니다…";
+  api("/api/auth/verify-email/confirm", { method: "POST", body: { token: token } })
+    .then(function (data) {
+      if (status) status.textContent = (data && data.message) || "이메일 인증이 완료됐습니다.";
+      // 로그인 상태라면 승격된 사용자 정보를 다시 불러옵니다.
+      return api("/api/auth/me")
+        .then(function (me) {
+          if (me && me.user) currentUser = me.user;
+          renderNavUser();
+          renderProfile();
+        })
+        .catch(function () {});
+    })
+    .catch(function (err) {
+      if (status) status.textContent = "";
+      if (error) error.textContent = errorMessage(err);
+    });
+  return true;
+}
+
 function renderBirthdateFixWell() {
   var well = $("#birthdate-fix-well");
   if (!well) return;
@@ -1567,7 +1649,14 @@ function bindAuth() {
           signupForm.reset();
           var nicknameInput = $("#signup-nickname");
           if (nicknameInput) nicknameInput.dispatchEvent(new Event("input"));
-          afterAuthSuccess("가입이 완료됐습니다. 첫 아젠다에 들어가 내 사색을 먼저 적어 보세요.");
+          var signupMessage = "가입이 완료됐습니다. 첫 아젠다에 들어가 내 사색을 먼저 적어 보세요.";
+          // 마스터 승격 대상 계정이면 이메일 인증 안내를 함께 보여 줍니다.
+          if (data && data.emailVerification && data.emailVerification.requested) {
+            signupMessage = data.emailVerification.sent
+              ? "가입이 완료됐습니다. 마스터 이메일 인증 메일을 보냈으니 메일의 링크를 열어 인증을 완료해 주세요."
+              : "가입이 완료됐습니다. 마스터 이메일 인증이 아직 남아 있습니다. MY 페이지에서 인증 메일을 다시 요청해 주세요.";
+          }
+          afterAuthSuccess(signupMessage);
           if (notice) {
             setLandingStatus(notice);
             setAuthMessage(notice);
@@ -2274,7 +2363,9 @@ function init() {
   bindMaster();
   bindPropose();
   bindBirthdateFix();
+  bindVerifyEmail();
 
+  if (openVerifyEmailFromHash()) return;
   if (openResetConfirmFromUrl()) return;
 
   api("/api/auth/me")
