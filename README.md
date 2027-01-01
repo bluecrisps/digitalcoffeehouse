@@ -49,6 +49,7 @@ npm test
 | `PUBLIC_BASE_URL` | 미설정 | 비밀번호 재설정 링크(`/reset-password?token=...`)와 마스터 이메일 인증 링크(`/#verify-email=...`) 앞에 붙일 공개 주소. 미설정 시 상대 경로를 사용합니다. |
 | `TRIAL_HASH_PEPPER` | 미설정 | 무료체험 반복 지급 방지용 이메일 HMAC 전용 pepper. 미설정 시 `DATA_ENCRYPTION_KEY`를 재사용합니다. 운영에서는 DB와 별도 보관을 권장합니다. |
 | `TRIAL_HASH_RETENTION_DAYS` | `180` | 무료체험 해시(`trial_redemption_hashes`) 보관 기간(일). 1~730 범위로 보정합니다. |
+| `CLEANUP_INTERVAL_MS` | `3600000`(1시간) | 만료 데이터 정리 배치 주기(ms). 1000 미만·잘못된 값은 기본값으로 동작합니다. 기동 시 1회는 주기와 무관하게 항상 실행합니다. |
 | `NODE_ENV` | 미설정 | `production`이면 개발용 재설정·인증 링크 에코(`DEV_ECHO_RESET_LINK`)를 항상 끕니다. |
 | `DEV_ECHO_RESET_LINK` | 미설정(`false`) | 개발/테스트 전용. `true`이고 `NODE_ENV`가 `production`이 아니면 비밀번호 재설정 링크와 이메일 인증 링크(`/#verify-email=...`)를 응답과 서버 로그에서 확인할 수 있습니다. 운영에서는 켜지 마세요. |
 
@@ -119,7 +120,7 @@ npm test
 
 ### 마스터 승격(이메일 인증)
 
-- **배포 순서**: SMTP 설정 확인 → 마스터 계정 이메일 재인증(또는 SMTP 미설정 시 `server/promote-master.mjs` 수동 승격) → 서비스 공개. 자세한 절차와 체크리스트는 `pm/DEPLOYMENT-RUNBOOK.md` §2.4·§8에 있다.
+- **배포 순서**: SMTP 설정 확인 → 외부 가입을 열기 전에 `MASTER_EMAIL` 계정 생성·이메일 인증(또는 SMTP 미설정 시 `server/promote-master.mjs` 수동 승격) → `ALLOW_MASTER_SIGNUP` 끄기 → 서비스 공개. 실제 SMTP 발송은 아직 실서버 미검증입니다. 자세한 절차와 체크리스트는 `pm/DEPLOYMENT-RUNBOOK.md` §2.4·§8에 있다.
 - **가입 시**: `ALLOW_MASTER_SIGNUP=true`이고 정규화한 이메일이 `MASTER_EMAIL`과 같으면, 가입 직후 `email_verifications`에 `purpose='master_promotion'` 토큰을 발급하고(평문 토큰은 저장하지 않고 SHA-256 해시만) 인증 메일을 보냅니다. `role`은 여전히 `user`입니다. SMTP가 설정되지 않으면 가입은 성공하고 인증은 대기 상태로 남습니다(운영 응답·로그에 토큰을 남기지 않음).
 - **메일 링크**: `PUBLIC_BASE_URL` + `/#verify-email=<토큰>`. 토큰은 URL 조각(해시)에만 있어 서버 요청·Referer·접근 로그에 남지 않습니다. 프론트(`app.js`)가 조각을 읽어 주소창에서 지운 뒤 `POST /api/auth/verify-email/confirm` 본문 `{ token }`으로 보냅니다.
 - **확인**: 토큰 해시 조회 → 미사용·미만료(30분)·`attempts < 5`·`purpose='master_promotion'`·현재 `MASTER_EMAIL` 일치를 검증한 뒤, 한 트랜잭션에서 `email_verifications.used_at`, `users.email_verified_at`, `users.role='master'`를 기록합니다. 실패는 `attempts`를 1 늘리고 5회에 도달하면 토큰을 무효화합니다.
@@ -156,6 +157,7 @@ npm test
 - 데이터 위치: 기본값 `server/data/coffeehouse.db`(SQLite, WAL 모드). DB 파일이 없으면 시작 시 자동으로 생성합니다. 데이터가 비어 있으면 샘플 사색 글과 대댓글이 함께 들어갑니다.
 - 주요 테이블: `users`, `posts`(사색), `replies`(대댓글), `reports`, `applications`, `sessions`, `events`, `nickname_history`, `password_resets`, `email_verifications`(마스터 승격 이메일 인증 토큰, SHA-256 해시만), `agenda_proposals`(탈퇴 시 `proposer_id` NULL 익명화), `trial_redemption_hashes`(무료체험 반복 지급 방지용 이메일 일방향 HMAC, 계정 미연결).
 - 개인정보 암호화: 이메일·닉네임은 `DATA_ENCRYPTION_KEY`로 AES-256-GCM 암호화해 저장하고, 조회는 HMAC 해시(`email_hash`, `nickname_hash`)로 합니다. 운영에서 키를 환경변수로 주지 않으면 서버가 DB 옆에 `coffeehouse.db.encryption-key` 파일을 만들어 사용합니다.
+- 만료 데이터 정리: 서버 기동 시 1회 + 이후 `CLEANUP_INTERVAL_MS`(기본 1시간)마다 `cleanupExpiredRecords()`가 `expires_at`이 지난 `sessions`·`password_resets`·`email_verifications`·`trial_redemption_hashes` 행만 삭제합니다(사용자·글·댓글·신고·신청·이벤트·닉네임 이력은 대상 아님). 인터벌은 `.unref()`로 프로세스 종료를 막지 않으며 서버 종료(`close`) 시 `clearInterval`로 해제합니다.
 - `.gitignore` 대상: `node_modules/`, `.env`, `server/data/`, `*.db`, `*.db-shm`, `*.db-wal`, `.DS_Store`
 - 백업: DB는 WAL 모드(`PRAGMA journal_mode = WAL`)입니다. **서버가 실행 중일 때 `coffeehouse.db` 파일만 복사하면 최근 커밋이 빠지거나 `-wal`과 어긋날 수 있습니다.** 안전한 백업은 ① 서버를 중단한 뒤 `coffeehouse.db`(+ 있으면 `coffeehouse.db-wal`·`coffeehouse.db-shm`)를 복사하거나, ② `VACUUM INTO`로 일관된 사본 하나를 만드는 것입니다. 또한 `DATA_ENCRYPTION_KEY`(미설정 시 DB 옆 `coffeehouse.db.encryption-key` 파일)가 없으면 백업본의 이메일·닉네임을 복호화할 수 없으므로 키 파일을 DB와 함께 보관하고, 운영에서는 고정된 `DATA_ENCRYPTION_KEY` 환경변수 사용을 강력히 권장합니다.
 

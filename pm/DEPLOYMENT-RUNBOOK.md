@@ -66,19 +66,21 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
 | `PUBLIC_BASE_URL` | 공개 주소(예: `https://<배포주소>`) | 비밀번호 재설정 링크(`/reset-password?token=...`)와 마스터 이메일 인증 링크(`/#verify-email=...`) 앞에 붙임. 미설정 시 상대 경로 **[사실: `handlePasswordResetRequest`·`buildEmailVerificationUrl`]** |
 | `TRIAL_HASH_PEPPER` | DB 밖 비밀관리 수단에 보관한 별도 pepper | 무료체험 반복 지급 방지용 이메일 HMAC 전용. 미설정 시 `DATA_ENCRYPTION_KEY`를 재사용하므로 **운영에서는 별도 설정 권장** **[사실: `trialEmailHashOf`]** |
 | `TRIAL_HASH_RETENTION_DAYS` | `180`(기본) | `trial_redemption_hashes` 보관 기간(일). 1~730 범위로 보정 **[사실]** |
+| `CLEANUP_INTERVAL_MS` | `3600000`(기본, 설정 불필요) | 만료 데이터 정리 배치 주기(ms). 1000 미만·잘못된 값은 기본 1시간으로 동작. 기동 시 1회는 주기와 무관하게 항상 실행 **[사실]** |
 | `NODE_ENV` | `production` | `production`이면 `DEV_ECHO_RESET_LINK`를 항상 끔 **[사실: `IS_PRODUCTION`]** |
 | `DEV_ECHO_RESET_LINK` | **미설정(운영 금지)** | 비운영에서만 `true`일 때 재설정 링크와 이메일 인증 링크(`/#verify-email=...`)를 응답·로그로 에코. 운영(`NODE_ENV=production`)에서는 `true`여도 동작하지 않음 **[사실]** |
 
-### 2.4 마스터 승격(이메일 인증)과 안전한 배포 순서 **[사실: 2026-12-31 PR #4]**
+### 2.4 마스터 승격(이메일 인증)과 안전한 배포 순서 **[사실: 2026-12-31 PR #4·#5]**
 
 - 마스터 판정은 `role='master'` + 현재 `MASTER_EMAIL` 일치 + `users.email_verified_at` 존재의 세 조건입니다. 가입 시 `role`은 항상 `user`이며, `ALLOW_MASTER_SIGNUP=true`이고 `MASTER_EMAIL`과 같은 이메일로 가입하면 `email_verifications`(`purpose='master_promotion'`) 토큰이 발급되고 인증 메일이 발송됩니다(30분 유효·1회용·실패 5회 시 무효화, 시간당 재요청 계정·IP 각 3회).
 - **no grandfathering(기존 마스터 예외 없음)**: 기존 DB에는 `users.email_verified_at` 컬럼만 추가되고 값을 채우지 않습니다. 업그레이드 전 `role='master'` 계정도 `email_verified_at IS NULL`이면 마스터 권한이 없습니다. 기존 마스터는 로그인 후 MY의 "마스터 이메일 인증"에서 인증 메일을 다시 요청해 링크(`/#verify-email=...`)를 열거나, SMTP 미설정 시 아래 수동 승격을 실행해야 합니다.
-- **안전한 배포 순서 (반드시 이 순서로)**: **SMTP 설정 확인 → 마스터 계정 이메일 재인증(또는 SMTP 미설정 시 `promote-master.mjs` 수동 승격) → 서비스 공개**
-  1. **SMTP 설정 확인** — `SMTP_HOST`·`SMTP_FROM`·`PUBLIC_BASE_URL`로 비밀번호 재설정 메일과 마스터 이메일 인증 메일이 실제 도착하는지 확인한다. 메일의 인증 토큰은 `/#verify-email=...` 조각(해시)에 있고, 프론트가 읽어 POST 본문(`POST /api/auth/verify-email/confirm`, `{ token }`)으로만 보낸다(Referer·서버 접근 로그에 남지 않음). **[사실]**
-  2. **마스터 계정 이메일 재인증** — 배포 후 `MASTER_EMAIL` 계정으로 로그인해 MY의 "인증 메일 다시 보내기"(`POST /api/auth/verify-email/request`)로 메일을 받고 링크를 열어 인증을 완료한다. 성공 후 `GET /api/master/members`가 200인지, DB `users.role='master'`·`email_verified_at`이 기록됐는지 확인한다. **[사실]**
-     - **SMTP를 설정할 수 없으면(수동 승격)**: 서버가 쓰는 DB와 같은 경로·같은 키로 `node server/promote-master.mjs --email <MASTER_EMAIL>`를 실행한다. 대상 `user id`·현재 `role`·`email_verified_at`을 보여 주고 `yes` 입력을 요구한다(테스트·자동화는 `--yes`). `MASTER_EMAIL`과 이메일이 다르거나, 계정이 없거나, 탈퇴 계정이면 종료 코드 1로 중단한다. 승격은 `role='master'`·`email_verified_at=now`를 한 트랜잭션에서 기록하고 미사용 인증 토큰을 정리한다. DB 경로는 `DATABASE_PATH` → `DB_PATH` → `server/data/coffeehouse.db`(프로젝트 루트 기준), 키는 `DATA_ENCRYPTION_KEY` 또는 `<dbPath>.encryption-key`를 쓰며, 키가 없으면 새로 만들지 않고 실패한다. 운영 DB 전에는 백업 사본에서 먼저 리허설한다. **[사실: `server/promote-master.mjs`]**
+- **안전한 배포 순서 (반드시 이 순서로)**: **SMTP 설정 확인 → 외부 가입을 열기 전에 `MASTER_EMAIL` 계정 생성·이메일 인증(또는 SMTP 미설정 시 `promote-master.mjs` 수동 승격) → `ALLOW_MASTER_SIGNUP` 끄기 → 서비스(외부 가입) 공개**
+  1. **SMTP 설정 확인 (실서버 미검증 항목)** — `SMTP_HOST`·`SMTP_FROM`·`PUBLIC_BASE_URL`로 **비밀번호 재설정 메일 1회 + 마스터 이메일 인증 메일 1회**가 실제 주소로 도착하고 링크가 동작하는지 확인한다. **이 실제 SMTP 발송은 아직 실서버(운영 환경)에서 검증된 적이 없다(로컬 가짜 SMTP로만 흐름을 검증함) — 배포 전 필수 체크 항목이다.** 메일의 인증 토큰은 `/#verify-email=...` 조각(해시)에 있고, 프론트가 읽어 POST 본문(`POST /api/auth/verify-email/confirm`, `{ token }`)으로만 보낸다(Referer·서버 접근 로그에 남지 않음). **[사실]**
+  2. **`MASTER_EMAIL` 계정 선생성 + 이메일 인증 (외부 가입 공개 전)** — **`MASTER_EMAIL` 주소를 아는 제3자가 먼저 가입해 그 이메일 행을 선점하면 실제 소유자는 같은 이메일로 다시 가입할 수 없으므로, 외부 가입(가입 폼·가입 링크)을 열기 전에 `MASTER_EMAIL` 계정을 먼저 생성하고 이메일 인증까지 마친다.** `ALLOW_MASTER_SIGNUP=true`와 `MASTER_EMAIL`을 설정한 상태에서 가입 폼으로 `MASTER_EMAIL` 계정을 생성하면(가입 시 `role='user'`) 승격용 인증 메일이 발송되고, 링크(`/#verify-email=...`)를 열어 인증을 완료하면 `role='master'`·`email_verified_at`이 기록된다. 기존 DB에 이미 `MASTER_EMAIL` 계정이 있으면 배포 후 로그인해 MY의 "인증 메일 다시 보내기"(`POST /api/auth/verify-email/request`)로 재인증한다. 성공 후 `GET /api/master/members`가 200인지, DB `users.role='master'`·`email_verified_at`이 기록됐는지 확인한다. **[사실]**
+     - **SMTP를 설정할 수 없으면(수동 승격)**: 같은 `MASTER_EMAIL` 계정을 먼저 만든 뒤(계정이 없으면 수동 승격은 실패한다), 서버가 쓰는 DB와 같은 경로·같은 키로 `node server/promote-master.mjs --email <MASTER_EMAIL>`를 실행한다. 대상 `user id`·현재 `role`·`email_verified_at`을 보여 주고 `yes` 입력을 요구한다(테스트·자동화는 `--yes`). `MASTER_EMAIL`과 이메일이 다르거나, 계정이 없거나, 탈퇴 계정이면 종료 코드 1로 중단한다. 승격은 `role='master'`·`email_verified_at=now`를 한 트랜잭션에서 기록하고 미사용 인증 토큰을 정리한다. DB 경로는 `DATABASE_PATH` → `DB_PATH` → `server/data/coffeehouse.db`(프로젝트 루트 기준), 키는 `DATA_ENCRYPTION_KEY` 또는 `<dbPath>.encryption-key`를 쓰며, 키가 없으면 새로 만들지 않고 실패한다. 운영 DB 전에는 백업 사본에서 먼저 리허설한다. **[사실: `server/promote-master.mjs`]**
      - 비상시 직접 SQL(백업 후, 서버 중단 상태 권장): `UPDATE users SET role='master', email_verified_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id='<user id>';`
-  3. **서비스 공개** — 1·2가 끝나고 `GET /api/master/members`가 200으로 마스터 기능이 동작하는 것을 확인한 뒤 공개한다. `ALLOW_MASTER_SIGNUP`은 마스터 인증이 끝난 뒤 끄고, 기존 `role='master'` 행이 `email_verified_at IS NULL`인 상태로 공개되지 않았는지 확인한다. **[사실/제안]**
+  3. **`ALLOW_MASTER_SIGNUP` 끄기** — 마스터 인증이 끝나면 `ALLOW_MASTER_SIGNUP`을 미설정(꺼짐)으로 되돌린다. **[제안]**
+  4. **서비스 공개** — 1~3이 끝나고 `GET /api/master/members`가 200으로 마스터 기능이 동작하는 것을 확인한 뒤 외부 가입을 열어 공개한다. 기존 `role='master'` 행이 `email_verified_at IS NULL`인 상태로 공개되지 않았는지 확인한다. **[사실/제안]**
 
 ## 3. DB 백업 절차
 
@@ -121,6 +123,7 @@ Copy-Item server\data\coffeehouse.db.encryption-key ".\backups\$stamp\" -ErrorAc
    - 코드 검증은 `npm test`(스모크 테스트)로 한다. **[사실]** GitHub Actions CI 워크플로(`.github/workflows/ci.yml`, `main` 푸시·모든 PR에서 Node 22로 `npm test` 실행) 템플릿은 PR #2 본문에 준비돼 있으나, GitHub App 토큰에 `workflows` 권한이 없어 **아직 저장소 브랜치에 커밋되지 않았습니다.** 저장소 관리자가 GitHub 웹에서 `.github/workflows/ci.yml`을 수동으로 추가하기 전까지 CI는 자동 실행되지 않으므로, 그때까지는 로컬에서 `npm test`를 직접 실행해 통과를 확인한다. **[사실]**
 2. `.env`에 §2.3 값을 설정한다. 특히 `COOKIE_SECURE=true`, `ADMIN_TOKEN`을 확인한다.
 3. 서버를 기동한다: `npm start` 또는 `node server/server.js`. **[사실]** 기동 로그의 `Server listening on http://...`를 확인한다.
+   - 만료 데이터 정리: 기동 시 1회, 이후 `CLEANUP_INTERVAL_MS`(기본 1시간, 최소 1000ms)마다 `cleanupExpiredRecords()`가 `expires_at`이 지난 `sessions`·`password_resets`·`email_verifications`·`trial_redemption_hashes` 행만 삭제한다(사용자·글·댓글·신고·신청·이벤트 등은 대상이 아님). 인터벌은 `.unref()`로 프로세스 종료를 막지 않고 서버 종료(`close`) 시 `clearInterval`로 해제한다. **[사실: 2026-12-31 PR #5]**
 4. HTTPS 프록시가 있으면 프록시 경유 주소로 접속해 정적 파일과 폰트(`/fonts/*.woff2`)가 정상 서빙되는지 확인한다. 폰트는 자체 호스팅이며 외부 CDN에 의존하지 않는다. **[사실]**
 
 ## 5. 배포 후 검증 (smoke checks)
@@ -212,8 +215,9 @@ node migrate-database.mjs "C:\path\to\staging\coffeehouse.db"
 - [ ] `DATA_ENCRYPTION_KEY`를 고정된 환경변수로 주입하고 백업본과 분리 보관함(미설정 시 `coffeehouse.db.encryption-key` 파일을 DB와 함께 백업; 키 분실 시 이메일·닉네임 복호화 불가)
 - [ ] DB 백업은 서버 중단 후 복사(또는 `VACUUM INTO`)로 수행했고 `-wal`/`-shm`·키 파일 누락이 없음
 - [ ] `MASTER_EMAIL` 설정 및 `ALLOW_MASTER_SIGNUP`이 마스터 계정 인증 후 꺼져 있음
-- [ ] `SMTP_*`·`PUBLIC_BASE_URL` 설정 시 비밀번호 재설정 메일 1건과 마스터 이메일 인증 메일 1건이 실제 도착하고 링크가 동작함
-- [ ] 배포 순서(§2.4) 준수: SMTP 설정 확인 → 마스터 계정 이메일 재인증(또는 SMTP 미설정 시 `node server/promote-master.mjs --email <MASTER_EMAIL>` 수동 승격) → 서비스 공개, 공개 후 `GET /api/master/members` 200 확인
+- [ ] `SMTP_*`·`PUBLIC_BASE_URL` 설정 시 비밀번호 재설정 메일 1건과 마스터 이메일 인증 메일 1건이 실제 도착하고 링크가 동작함 — **실제 SMTP 발송은 아직 실서버 미검증이므로 배포 전 반드시 1회씩 실발송 확인**
+- [ ] 외부 가입 공개 전 `MASTER_EMAIL` 계정 생성·이메일 인증 완료(제3자 선점 방지)
+- [ ] 배포 순서(§2.4) 준수: SMTP 설정 확인 → 외부 가입 공개 전 `MASTER_EMAIL` 계정 생성·이메일 인증(또는 SMTP 미설정 시 `node server/promote-master.mjs --email <MASTER_EMAIL>` 수동 승격) → `ALLOW_MASTER_SIGNUP` 끄기 → 서비스 공개, 공개 후 `GET /api/master/members` 200 확인
 - [ ] no grandfathering: 기존 `role='master'` 계정이 `email_verified_at IS NULL`인 채 남지 않음(재인증 또는 수동 승격 완료)
 - [ ] `NODE_ENV=production`·`DEV_ECHO_RESET_LINK` 미설정 확인
 - [ ] 테스트 계정 비밀번호를 운영 기록에 남기지 않음
@@ -228,4 +232,4 @@ node migrate-database.mjs "C:\path\to\staging\coffeehouse.db"
 - SMTP 제공자·발신 주소(`SMTP_FROM`)·`PUBLIC_BASE_URL`: **[미확인]**
 - `DATA_ENCRYPTION_KEY`·`TRIAL_HASH_PEPPER` 보관 수단: **[미확인]**
 - 배포 DB 시드 포함 여부: **[미확인 — PM 확정 필요]** (CMP-R10)
-- 만료 세션·보관 기간 만료 데이터의 정기 정리 배치: **[제안·미구현]** (`RETENTION-POLICY.md` §4)
+- 만료 데이터 정기 정리 배치: **구현됨(2026-12-31 PR #5)** — 기동 시 1회 + 1시간(`CLEANUP_INTERVAL_MS`)마다 `sessions`·`password_resets`·`email_verifications`·`trial_redemption_hashes`의 만료 행 삭제(`RETENTION-POLICY.md` §4). 보관 기간이 법무 미확정인 데이터(회원·글·댓글·신고·신청·이벤트·닉네임 이력)는 정리 대상에서 제외
