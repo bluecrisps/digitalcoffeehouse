@@ -776,6 +776,23 @@ const q = {
   hideReply: db.prepare(
     "UPDATE replies SET hidden_at = COALESCE(hidden_at, ?) WHERE id = ?"
   ),
+  // 논총 수록 후보(2027-01-01 PR #6): 논총 2차활용에 동의한 작성자의 공개 글만 선별합니다.
+  // - u.nontong_consent = 1  : 동의자만. 동의 철회(false) 즉시 이 쿼리에서 빠집니다(별도 스냅샷 없음).
+  // - u.withdrawn_at IS NULL : 탈퇴 계정 제외(탈퇴 시 withdrawUser가 nontong_consent=0으로도 덮지만 이중 방어).
+  // - p.hidden_at IS NULL    : 운영자 숨김·탈퇴 파기 글 제외.
+  // - 시드 샘플(seed-user-*, seed-post-*) 제외: 화면에 「예시 글」로 표시되는 예시 데이터이므로 발행 대상이 아닙니다.
+  anthologyCandidates: db.prepare(
+    `SELECT p.id, p.agenda_key, p.body, p.created_at,
+            u.nickname AS author_nickname, u.nickname_enc AS author_nickname_enc,
+            u.nontong_consented_at AS nontong_consented_at
+     FROM posts p JOIN users u ON u.id = p.user_id
+     WHERE p.hidden_at IS NULL
+       AND u.nontong_consent = 1
+       AND u.withdrawn_at IS NULL
+       AND p.user_id NOT LIKE 'seed-user-%'
+       AND p.id NOT LIKE 'seed-post-%'
+     ORDER BY p.created_at ASC, p.rowid ASC`
+  ),
   ownPostsForWithdrawal: db.prepare(
     `SELECT id, agenda_key, body, created_at FROM posts
      WHERE user_id = ? ORDER BY created_at ASC, rowid ASC`
@@ -845,6 +862,13 @@ function purgeExpiredTrialHashes(nowIsoValue) {
 // 대상은 만료 기준(expires_at)이 명확한 임시·인증 테이블뿐입니다:
 // sessions(7일) · password_resets(30분) · email_verifications(30분) · trial_redemption_hashes(기본 180일).
 // 사용자 계정·글·댓글·신고·신청·이벤트·닉네임 이력 등 보관 기간이 법무 확정 전인 데이터는 건드리지 않습니다.
+//
+// [필수 규칙 — expires_at 형식] 이 배치(와 위의 만료 조회 쿼리들)는 expires_at을 문자열 `<=`로 비교합니다.
+// 따라서 expires_at에 넣는 값은 반드시 UTC ISO 8601 고정폭 문자열, 즉 `new Date(...).toISOString()`
+// (예: `2027-01-01T04:00:00.000Z`) 형식만 사용해야 합니다. (인스팅트 PR #5 비차단 주석 ①)
+// 로컬 타임 문자열(`2027-01-01 13:00:00`)이나 타임존 오프셋이 붙은 값(`+09:00`)처럼 형식이 다른 값을 넣으면
+// 문자열 비교 순서가 어긋나 정리가 조용히 아무 것도 지우지 않거나(만료가 늦게 지워짐) 아직 유효한 행을 먼저 지울 수 있습니다.
+// 새 테이블에 expires_at을 추가할 때도 같은 형식(toISOString())만 쓰고, nowIso()도 같은 형식입니다.
 function cleanupExpiredRecords(nowIsoValue) {
   const nowValue = nowIsoValue || nowIso();
   const removed = { sessions: 0, passwordResets: 0, emailVerifications: 0, trialRedemptionHashes: 0 };
@@ -888,6 +912,11 @@ function stopCleanupScheduler() {
 }
 
 // 서버 기동 시 1회 만료 데이터를 정리하고, 이후 CLEANUP_INTERVAL_MS 주기로 반복합니다.
+// [실행 시점 — 의도한 동작] 아래 cleanupExpiredRecords(nowIso())는 서버가 포트를 열기 전,
+// 이 모듈이 로드(import/require)되는 시점에 바로 1회 실행됩니다. (인스팅트 PR #5 비차단 주석 ②)
+// 따라서 HTTP 서버를 띄우지 않고 이 모듈을 불러오기만 하는 스크립트·도구·테스트도 이 정리(만료 행 삭제)를
+// 한 번 수행합니다. 만료된 임시·인증 행만 지우는 안전한 동작이라 의도적으로 그대로 두며,
+// 정리를 피해야 하는 작업은 별도 DB 사본에서 실행하세요.
 cleanupExpiredRecords(nowIso());
 startCleanupScheduler();
 
@@ -2619,6 +2648,34 @@ function handleMasterUpdateMembership(req, res, userId, body) {
 }
 
 // ---------------------------------------------------------------------------
+// 논총 수록 후보 조회 (마스터 전용, 2027-01-01 PR #6)
+// CMP-R05·SPEC("논총 제외는 nontong_consent=false 글 필터"): 논총 2차활용 동의자 글만 서버 쿼리
+// (q.anthologyCandidates)에서 강제로 선별합니다. 필터는 요청 시점의 DB 상태를 그대로 읽으므로
+// 동의 철회·재동의, 운영자 숨김, 탈퇴가 다음 조회에 바로 반영됩니다.
+// 논총 발행(PDF/ePub 제작·편집) 자체는 아직 구현 전이며, 이 API는 발행 전 후보 목록 조회만 합니다.
+// 응답에는 작성자 이메일을 넣지 않고 닉네임·동의 시각까지만 내려줍니다.
+// ---------------------------------------------------------------------------
+function listAnthologyCandidates() {
+  return q.anthologyCandidates.all().map((row) => ({
+    postId: row.id,
+    agendaKey: row.agenda_key,
+    agendaTitle: (AGENDAS_BY_KEY.get(row.agenda_key) || {}).title || null,
+    body: row.body,
+    authorNickname: decryptField(row.author_nickname_enc) || row.author_nickname || "알 수 없음",
+    createdAt: row.created_at,
+    nontongConsentedAt: row.nontong_consented_at || null,
+  }));
+}
+
+function handleMasterAnthologyCandidates(req, res) {
+  const master = requireMaster(req);
+  const candidates = listAnthologyCandidates();
+  // 누가 언제 후보 목록을 열람했는지 이벤트 로그에 남깁니다(개인정보·글 본문은 넣지 않고 건수만).
+  logEvent("anthology_candidates_viewed", master.id, { count: candidates.length });
+  sendJson(res, 200, { candidates });
+}
+
+// ---------------------------------------------------------------------------
 // 사용자 어젠다 제안: 로그인 회원이 제안하고, 마스터가 승인하면 어젠다 목록에 게시됩니다.
 // ---------------------------------------------------------------------------
 function proposalToPublic(row, proposer) {
@@ -3023,6 +3080,7 @@ function matchApiRoute(method, pathname) {
     "/api/users/me/commented-agendas": ["GET"],
     "/api/users/me/agenda-proposals": ["GET", "POST"],
     "/api/master/agenda-proposals": ["GET"],
+    "/api/master/anthology/candidates": ["GET"],
     "/api/users/me/withdraw": ["POST"],
     "/api/agendas": ["GET"],
     "/api/reports": ["POST"],
@@ -3141,6 +3199,9 @@ async function handleApi(req, res, pathname) {
       return;
     case "/api/master/agenda-proposals":
       handleMasterProposals(req, res);
+      return;
+    case "/api/master/anthology/candidates":
+      handleMasterAnthologyCandidates(req, res);
       return;
     case "masterReviewProposal":
       handleMasterReviewProposal(req, res, route.params[0], body);
