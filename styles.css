@@ -1080,6 +1080,123 @@ a:hover {
   width: auto;
 }
 
+/* 마스터 전용: 신고·임시조치 관리 / Phase T 지표 (2027-01-02 PR #7) */
+.admin-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  align-items: flex-end;
+  margin: var(--space-sm) 0 var(--space-xs);
+}
+
+.admin-toolbar__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+  font-size: var(--text-caption);
+  color: var(--color-muted);
+}
+
+.admin-toolbar select {
+  min-height: 40px;
+  box-sizing: border-box;
+  border: var(--rule-hair) solid var(--color-ink);
+  border-radius: var(--radius-card);
+  background: var(--color-paper);
+  padding: var(--space-2xs) var(--space-xs);
+  color: var(--color-ink);
+  font-size: var(--text-caption);
+}
+
+.admin-toolbar select:focus {
+  border-color: var(--color-accent);
+  outline: 3px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.admin-table-wrap {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.admin-table {
+  width: 100%;
+  min-width: 640px;
+  border-collapse: collapse;
+  font-size: var(--text-caption);
+  line-height: 1.5;
+}
+
+.admin-table thead th {
+  border-bottom: var(--rule-double) double var(--color-ink);
+  padding: var(--space-xs) var(--space-sm) var(--space-xs) 0;
+  text-align: left;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.admin-table tbody td {
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+  padding: var(--space-xs) var(--space-sm) var(--space-xs) 0;
+  vertical-align: top;
+  text-align: left;
+}
+
+.admin-report-target {
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.admin-report-body {
+  color: var(--color-ink-2);
+  word-break: break-word;
+}
+
+.admin-report-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2xs);
+  align-items: center;
+}
+
+.admin-badge {
+  display: inline-block;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.admin-badge--received {
+  background: var(--color-lamp-soft);
+  color: var(--color-ink);
+}
+
+.admin-badge--hidden {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-deep);
+}
+
+.admin-badge--dismissed {
+  background: var(--color-sage-soft);
+  color: var(--color-sage);
+}
+
+.admin-pager {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  margin-top: var(--space-xs);
+}
+
+#master-metrics .ledger tbody th,
+#master-metrics .ledger tbody td {
+  padding-top: var(--space-xs);
+  padding-bottom: var(--space-xs);
+  font-size: var(--text-caption);
+}
+
 .my-comments-list,
 .my-comments-all-list,
 .my-comment-items {

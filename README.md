@@ -90,7 +90,10 @@ npm test
 | POST | `/api/master/members/:userId/reset-password` | 마스터 전용 회원 비밀번호 리셋(마스터·탈퇴 계정 제외, 기존 세션 해제) |
 | GET | `/api/master/agenda-proposals` | 마스터 전용 어젠다 제안 목록 |
 | POST | `/api/master/agenda-proposals/:proposalId/review` | 마스터 전용 어젠다 제안 승인/거절 |
-| GET | `/api/master/anthology/candidates` | 마스터 전용 논총 수록 후보 목록. 논총 2차활용에 동의(`nontong_consent=1`)한 작성자의 공개 글만 서버 쿼리에서 선별합니다(숨김 글·탈퇴 계정·시드 샘플 제외, 작성자 이메일 미포함). 동의를 철회하면 다음 조회부터 빠집니다. 논총 발행(PDF/ePub) 자체는 아직 없습니다. |
+| GET | `/api/master/anthology/candidates` | 마스터 전용 논총 수록 후보 목록. 논총 2차활용에 동의(`nontong_consent=1`)한 작성자의 공개 글만 서버 쿼리에서 선별합니다(숨김 글·탈퇴 계정·시드 샘플 제외, 작성자 이메일 미포함). 동의를 철회하면 다음 조회부터 빠집니다. `limit`(기본 50·최대 200)·`offset` 페이지네이션을 지원하고 응답에 `total`·`limit`·`offset`·`hasMore`를 포함합니다(2027-01-02 PR #7). 논총 발행(PDF/ePub) 자체는 아직 없습니다. |
+| GET | `/api/master/reports` | 마스터 전용 신고 목록(2027-01-02 PR #7). 쿼리 `status`(`received`/`hidden`/`dismissed`)·`reason`(정확히 일치) 필터, `limit`(기본 50·최대 200)·`offset`(기본 0). 대상 글·대댓글의 본문·작성자 닉네임·숨김 상태를 포함하고 **신고자 정보와 이메일은 반환하지 않습니다**. 조회할 때마다 `events`에 `master_reports_viewed` 감사 로그를 남깁니다. |
+| POST | `/api/master/reports/:reportId/action` | 마스터 전용 신고 상태 전이·복원(2027-01-02 PR #7). 본문 `{action: "hide"|"dismiss"|"restore"}`. `hide`: `received`→`hidden` + 대상 숨김, `dismiss`: `received`→`dismissed`(대상 변경 없음), `restore`: `hidden`→`dismissed` + 숨김 해제. 같은 대상의 같은 상태 신고는 일괄 전이합니다. 전이 결과는 `events`에 `master_report_action`으로 남깁니다. 이미 처리된 상태와 맞지 않으면 409. |
+| GET | `/api/master/metrics` | 마스터 전용 Phase T 핵심 지표 집계(2027-01-02 PR #7). `days`(기본 28·1~365) 창의 가입·아젠다 글·재참여·유료 전환 관심(무료체험 신청)·탈퇴·활동 회원 건수만 반환하며 이메일·IP·본문은 포함하지 않습니다. 조회 시 `master_metrics_viewed` 기록. |
 | PATCH | `/api/users/me/nickname` | 닉네임 변경. 가입 후 7일 이내 1회 즉시 변경, 이후 마지막 변경 기준 30일 쿨다운. |
 | PATCH | `/api/users/me/birth-date` | 생년월일이 없는 기존 계정의 1회 생년월일 입력(만 14세 이상). 이미 있으면 변경할 수 없습니다. |
 | PATCH | `/api/users/me/nontong-consent` | 논총 2차활용 동의 철회/재동의(`{nontongConsent: boolean}`). |
@@ -116,8 +119,27 @@ npm test
 
 ### 마스터 역할과 관리자 숨김의 구분
 
-- **마스터**: 세 조건을 모두 만족하는 계정입니다 — ① `role='master'` ② 현재 `MASTER_EMAIL`과 이메일 일치 ③ `email_verified_at` 존재(이메일 인증 완료). 가입 시 `role`은 항상 `user`이며, 가입만으로는 마스터가 되지 않습니다. 마스터는 로그인 세션으로 인증하고 회원 목록 조회, 멤버십 기간 조정, 회원 비밀번호 리셋(마스터 계정·탈퇴 계정 제외), 어젠다 제안 검토, 논총 수록 후보 조회를 할 수 있습니다. `MASTER_EMAIL`을 설정하지 않으면 마스터 기능은 꺼집니다.
+- **마스터**: 세 조건을 모두 만족하는 계정입니다 — ① `role='master'` ② 현재 `MASTER_EMAIL`과 이메일 일치 ③ `email_verified_at` 존재(이메일 인증 완료). 가입 시 `role`은 항상 `user`이며, 가입만으로는 마스터가 되지 않습니다. 마스터는 로그인 세션으로 인증하고 회원 목록 조회, 멤버십 기간 조정, 회원 비밀번호 리셋(마스터 계정·탈퇴 계정 제외), 어젠다 제안 검토, 논총 수록 후보 조회, 신고 목록 조회·조치(숨김·기각·복원), Phase T 지표 조회를 할 수 있습니다. `MASTER_EMAIL`을 설정하지 않으면 마스터 기능은 꺼집니다. MY 화면의 `master-well`(마스터 계정에만 표시)에 **신고·임시조치 관리** 섹션과 **Phase T 지표** 요약이 들어 있습니다. **[사실]**
 - **관리자 숨김 API**: 마스터와 별개로 `ADMIN_TOKEN`을 `X-Admin-Token` 헤더로 검증합니다. 미설정 시 `503`, 잘못된 토큰은 `401`입니다. 신고 접수 → 임시조치(숨김) → 통지·소명 → 복원/삭제 결정 → 기록 보관의 운영 절차는 `pm/MODERATION-RUNBOOK.md`(초안, 외부 법률 검토 대기)에 정리했습니다.
+
+### 신고·모더레이션 관리 (마스터 전용, 2027-01-02 PR #7)
+
+- **상태값**: `reports.status`는 SPEC 값을 그대로 씁니다 — `received`(접수) → `hidden`(임시조치=숨김) → `dismissed`(종결=기각·복원). `reports` 스키마는 바꾸지 않았고, 처리 시각·처리자·전이 결과는 `events`의 `master_report_action`에 남깁니다.
+- **일괄 전이**: 같은 대상(`target_type`+`target_id`)의 신고는 하나의 사건으로 묶어, `hide`는 `received`→`hidden`, `dismiss`는 `received`→`dismissed`, `restore`는 `hidden`→`dismissed`로 같은 상태의 신고를 함께 전이합니다. 응답의 `affectedReports`가 전이된 신고 수입니다.
+- **가드**: `hide`·`dismiss`는 그 신고가 `received`일 때만, `restore`는 `hidden`일 때만 허용(아니면 `409`). 대상이 없거나 `hidden_by='withdraw_destroy'`(탈퇴 파기 글)이면 `409`, 이미 숨김이 해제된 대상의 `restore`도 `409`입니다. 영구 삭제 확정(행 삭제·본문 비움)은 되돌릴 수 없어 API로 제공하지 않고 `pm/MODERATION-RUNBOOK.md` §4.3 수동 절차로 남깁니다.
+- **개인정보·감사 로그**: 목록 응답은 신고자 id·닉네임·이메일과 작성자 이메일을 넣지 않습니다. 조회 시 `master_reports_viewed`(마스터 id, `count`·`total`·`limit`·`offset`·`status_filter`·`reason_filtered`), 조치 시 `master_report_action`(마스터 id, `{report_id, action, target_type, target_id, from_status, to_status, affected_reports}`)을 `events`에 남기며 본문·이메일은 넣지 않습니다.
+- **화면**: MY 화면의 마스터 전용 영역(`#master-well`)에 신고·임시조치 관리 섹션(`#admin-reports`)을 추가했습니다. 상태/사유 필터, 이전·다음 페이지, 행별 숨김·기각·복원 버튼을 제공하고, 마스터가 아니면 서버가 401/403으로 막습니다.
+- **남은 것**: 작성자·신고자 통지(자동 메일 없음), 이의신청 접수, 자동 분류·병합, 영구 삭제 확정은 아직 수동 절차입니다.
+
+### Phase T 핵심 지표 로깅 (2027-01-02 PR #7)
+
+- Phase T(4주 시험) 지표를 `events` 테이블에 최소 개인정보로 기록·집계합니다(이메일·IP·본문 미저장). **이미 있던 이벤트는 중복으로 새로 남기지 않고 그대로 재집계합니다.**
+  - `agenda_post`(아젠다 글·대댓글) ← 기존 `reflection_created`·`reply_created` 이벤트 재집계
+  - `preorder_interest`(유료 전환 관심) ← 기존 `application_received`(무료체험 신청 — 현재 MVP에서 유료 전환 관심을 보이는 실제 기능) 재집계. 별도 유료 사전신청 버튼은 아직 없습니다.
+  - `revisit`(재참여) ← **새로 기록**: 가입 후 7일(168시간) 안, 가입일과 다른 날(KST)에 처음 돌아온 인증 요청을 사용자당 1회 기록합니다(세션 인증 시점 판정, `detail = {days_since_signup}`). 기존 `login` 이벤트는 재로그인만 남아 7일 세션 쿠키 재방문을 놓치기 때문입니다.
+  - `signup`·`user_withdrawn` ← 기존 이벤트 재집계.
+- `GET /api/master/metrics?days=28`가 위 이벤트를 `window`·`signup`·`agenda_post`·`revisit`·`preorder_interest`·`withdrawal`·`active_users`로 집계해 돌려줍니다(마스터 전용, `days` 기본 28·1~365 보정). 탈퇴 시 `events.user_id`가 NULL로 익명화되므로 distinct 사용자 수는 탈퇴자를 제외합니다.
+- 주의: 지표 수치는 Phase T 운영 판단용이고, 좋아요·조회수·순위 같은 사회적 지표 UI에는 쓰지 않습니다.
 
 ### 논총 2차활용 동의자 서버 필터 (마스터 전용 후보 조회, 2027-01-01 PR #6)
 
@@ -125,6 +147,7 @@ npm test
 - **포함 조건(서버 쿼리, [사실])**: ① 글 숨김 아님(`posts.hidden_at IS NULL`) ② 작성자가 논총 2차활용에 동의(`users.nontong_consent = 1`) ③ 작성자가 탈퇴하지 않음(`users.withdrawn_at IS NULL`) ④ 시드 샘플 글이 아님(`seed-user-*`·`seed-post-*` — 화면에 「예시 글」로 표시되는 예시 데이터). 작성순 고정.
 - **동적 반영**: 필터는 별도 스냅샷 없이 요청 시점의 DB 상태를 읽습니다. 회원이 `PATCH /api/users/me/nontong-consent`로 동의를 철회(`false`)하면 다음 조회부터 바로 빠지고, 재동의하면 다시 포함됩니다. 운영자가 글을 숨기거나(`PATCH /api/admin/posts/:id/hide`) 작성자가 탈퇴하면 그 글은 후보에서 빠집니다(탈퇴 계정은 동의도 함께 해제됩니다).
 - **응답 필드**: `postId`·`agendaKey`·`agendaTitle`·`body`·`authorNickname`(현재 닉네임)·`createdAt`·`nontongConsentedAt`. **작성자 이메일은 넣지 않습니다.** 조회할 때마다 `events`에 `anthology_candidates_viewed`(마스터 id, 건수만)가 기록됩니다.
+- **페이지네이션**(2027-01-02 PR #7): `limit`(기본 50·최대 200)·`offset`(기본 0)을 지원하고 응답에 `total`·`limit`·`offset`·`hasMore`를 포함합니다(기존 호출은 `candidates`만 읽으면 하위 호환). 잘못된 숫자는 기본값으로, 범위 밖은 경계값으로 보정합니다. 열람 이벤트 `anthology_candidates_viewed`에는 `count`·`total`·`limit`·`offset`을 남깁니다. 동의 철회 이력(`nontong_consented_at`을 NULL로 지우는 현행) 보관 여부는 법무/PM 결정 전이라 스키마를 바꾸지 않았습니다.
 - **현재 없는 것**: 논총 편집·발행·혜택, 발행 시점 닉네임 스냅샷 고정, 동의 이력 보관(철회 시 `nontong_consented_at`이 NULL로 지워지는 것은 현행 그대로), 후보 목록 화면(마스터 화면 없음 — API만).
 - **주의**: 시드 샘플 글은 위 필터에서 제외되지만, 실배포 DB에 시드 사용자(`seed-user-1`~`3`, `nontong_consent=1`)가 남아 있는 문제(CMP-R10)는 별도다. 배포 전 시드 포함 여부는 `pm/DEPLOYMENT-RUNBOOK.md` §9 · `compliance/COMPLIANCE-REVIEW.md` CMP-R10 참조.
 
@@ -158,14 +181,14 @@ npm test
 | M5 해제 후 공론장 열람(작성순, 숨김 글 제외) | 구현 | 작성순 고정 정렬, `hidden` 처리된 글은 목록에서 제외합니다. |
 | M6 대댓글 선택 작성/열람 | 구현 | 해제 후에만 작성과 열람을 허용하며, 강제가 아닙니다. |
 | M7 신고 버튼(해제된 글마다 실제 버튼), 신고 수 비공개 | 구현 | 해제된 글과 대댓글에 신고 버튼을 두고, 신고 수는 어떤 응답에도 노출하지 않습니다. |
-| M8 운영자 숨김 | 부분 구현 | 관리자 화면 없이 `ADMIN_TOKEN` 헤더(`X-Admin-Token`) 기반 API(`PATCH /api/admin/posts/:postId/hide`, `PATCH /api/admin/replies/:replyId/hide`)와 숨김 플래그로 대체합니다. 관리자 화면 없음. |
+| M8 운영자 숨김 | 구현 | 마스터 전용 신고·모더레이션 화면(MY의 신고·임시조치 관리 섹션)과 API(`GET /api/master/reports`, `POST /api/master/reports/:reportId/action`: 숨김·기각·복원)가 신고 처리·감사 로그를 담당합니다(2027-01-02 PR #7). `ADMIN_TOKEN` 헤더(`X-Admin-Token`) 기반 숨김 API(`PATCH /api/admin/posts/:postId/hide`, `PATCH /api/admin/replies/:replyId/hide`)도 유지합니다. 작성자 통지·자동 제재는 없습니다. |
 | M9 모의 결제/신청 폼 | 부분 구현 | 모의 신청만 구현합니다. 로그인한 회원의 무료체험 신청(`POST /api/applications`)에 신청 시점부터 168시간(1주) 체험을 부여하며 계정당 1회만 허용합니다(탈퇴 후 같은 이메일 재가입의 재지급은 단기 해시 저장소로 차단). 다만 이메일 해시(`trial_redemption_hashes`)는 기본 180일(`TRIAL_HASH_RETENTION_DAYS`) 뒤 만료·삭제되므로 **180일이 지나면 같은 이메일로도 다시 무료체험을 받을 수 있습니다**. 실PG 결제와 카드정보 수집은 없습니다. 멱등성 키와 분당 5회 제한으로 중복·스팸을 차단합니다. |
 | 정보주체 권리(탈퇴·동의 철회·정정) | 구현(초안 단계) | 탈퇴 API/UI: 본인 글 목록 표시 후 선택 파기, 나머지는 익명 보존. 닉네임 변경, 논총 동의 철회/재동의, 생년월일 1회 보정, 비밀번호 재설정을 제공합니다(이메일 변경은 없음). 개인정보처리방침·이용약관·보관·파기 정책은 `compliance/*-DRAFT.md` 초안 상태이며 법률전문가 검토가 필요합니다. 가입 화면은 초안 링크(`/terms`·`/privacy`, "초안 · 정식 공개 전 법률 검토 대기" 배지)만 연결하며, 확정본 게시·보관 기간 확정 등 공개 출시 전 필수 조치는 `compliance/COMPLIANCE-REVIEW.md` 참조. |
 
 ## 데이터와 백업
 
 - 데이터 위치: 기본값 `server/data/coffeehouse.db`(SQLite, WAL 모드). DB 파일이 없으면 시작 시 자동으로 생성합니다. 데이터가 비어 있으면 샘플 사색 글과 대댓글이 함께 들어갑니다.
-- 주요 테이블: `users`, `posts`(사색), `replies`(대댓글), `reports`, `applications`, `sessions`, `events`, `nickname_history`, `password_resets`, `email_verifications`(마스터 승격 이메일 인증 토큰, SHA-256 해시만), `agenda_proposals`(탈퇴 시 `proposer_id` NULL 익명화), `trial_redemption_hashes`(무료체험 반복 지급 방지용 이메일 일방향 HMAC, 계정 미연결).
+- 주요 테이블: `users`, `posts`(사색), `replies`(대댓글), `reports`, `applications`, `sessions`, `events`, `nickname_history`, `password_resets`, `email_verifications`(마스터 승격 이메일 인증 토큰, SHA-256 해시만), `agenda_proposals`(탈퇴 시 `proposer_id` NULL 익명화), `trial_redemption_hashes`(무료체험 반복 지급 방지용 이메일 일방향 HMAC, 계정 미연결). `events`에는 기존 도메인 이벤트 외에 PR #7의 감사·지표 이벤트(`master_reports_viewed`, `master_report_action`, `master_metrics_viewed`, `revisit`)가 남으며 본문·이메일·IP는 저장하지 않습니다.
 - 개인정보 암호화: 이메일·닉네임은 `DATA_ENCRYPTION_KEY`로 AES-256-GCM 암호화해 저장하고, 조회는 HMAC 해시(`email_hash`, `nickname_hash`)로 합니다. 운영에서 키를 환경변수로 주지 않으면 서버가 DB 옆에 `coffeehouse.db.encryption-key` 파일을 만들어 사용합니다.
 - 만료 데이터 정리: 서버 기동 시 1회 + 이후 `CLEANUP_INTERVAL_MS`(기본 1시간)마다 `cleanupExpiredRecords()`가 `expires_at`이 지난 `sessions`·`password_resets`·`email_verifications`·`trial_redemption_hashes` 행만 삭제합니다(사용자·글·댓글·신고·신청·이벤트·닉네임 이력은 대상 아님). 인터벌은 `.unref()`로 프로세스 종료를 막지 않으며 서버 종료(`close`) 시 `clearInterval`로 해제합니다.
 - `.gitignore` 대상: `node_modules/`, `.env`, `server/data/`, `*.db`, `*.db-shm`, `*.db-wal`, `.DS_Store`
@@ -189,7 +212,7 @@ npm test
 
 - 실PG 결제 연동(정기결제, 빌링키, 카드 사전입력, 일할 환불 계산)
 - HTTPS 배포 등 상용 배포 환경 구축
-- 모더레이션 고도화(경고·정지 단계, 신고 검토 화면, 관리자 화면)
+- 모더레이션 고도화(경고·정지 단계, 작성자 통지 자동 발송, 이의신청 접수, 신고 자동 분류) — 2027-01-02 PR #7에서 **마스터 전용 신고·모더레이션 관리 화면/API**(숨김·기각·복원 + 감사 로그)까지 구현했고, 경고·정지·통지 자동화는 미구현입니다
 - 논총 발행(PDF/ePub 제작, 혜택 설계) — 2027-01-01 PR #6에서 **논총 수록 후보 조회 API**(`GET /api/master/anthology/candidates`, 동의자 서버 필터)만 먼저 구현했고, 발행 자체는 미구현입니다
 - 다중 페르소나 슬롯, AI 사고분석 리포트
 - B2B 스폰서십, 오프라인 살롱, 카페·원두·굿즈 연계
