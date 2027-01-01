@@ -702,15 +702,23 @@ async function main() {
         pkg.status === 404,
       `home=${home.status} spec=${spec.status} server=${serverFile.status} pkg=${pkg.status}`
     );
-    const cssVersioned = await staticClient.get("/styles.css?v=20261231");
-    const jsVersioned = await staticClient.get("/app.js?v=20261231");
+    const cssVersioned = await staticClient.get("/styles.css?v=20270102");
+    const jsVersioned = await staticClient.get("/app.js?v=20270102");
     check(
-      "static index references cache-busted assets (?v=20261231) and they are served",
-      (home.text || "").includes("styles.css?v=20261231") &&
-        (home.text || "").includes("app.js?v=20261231") &&
+      "static index references cache-busted assets (?v=20270102) and they are served",
+      (home.text || "").includes("styles.css?v=20270102") &&
+        (home.text || "").includes("app.js?v=20270102") &&
         cssVersioned.status === 200 &&
         jsVersioned.status === 200,
       `css=${cssVersioned.status} js=${jsVersioned.status}`
+    );
+    check(
+      "static index includes master-only moderation UI section (PR #7)",
+      (home.text || "").includes('id="admin-reports"') &&
+        (home.text || "").includes('id="admin-report-status"') &&
+        (home.text || "").includes('id="master-metrics"') &&
+        (home.text || "").includes('id="master-well" hidden'),
+      `reports=${(home.text || "").includes("admin-reports")} metrics=${(home.text || "").includes("master-metrics")}`
     );
   }
 
@@ -1494,6 +1502,351 @@ async function main() {
         !!withdrawnAuthor && typeof withdrawnAuthor.withdrawn_at === "string" && withdrawnAuthor.nontong_consent === 0 &&
         !withdrawIds.includes(anthWithdraw.postId),
       `withdraw=${anthWithdrawRes.status} kept=${!!keptPost} hiddenAt=${keptPost?.hidden_at} author=${JSON.stringify(withdrawnAuthor)} stillListed=${withdrawIds.includes(anthWithdraw.postId)}`
+    );
+  }
+
+  // --- PR #7: 신고·모더레이션 관리자 API + Phase T 지표 로깅 + 논총 후보 페이지네이션 ---
+  {
+    const { DatabaseSync } = await import("node:sqlite");
+    const stamp = Date.now();
+    const master = new Client(baseUrl);
+    const mLogin = await master.post("/api/auth/login", { email: "master-smoke@example.com", password: "master-12" });
+    const masterMe = await master.get("/api/auth/me");
+    const masterId = masterMe.json?.user?.id || null;
+
+    const registerPoster = async (label, nickname, nontongConsent, agendaKey, body) => {
+      const client = new Client(baseUrl);
+      const email = `p7-${label}-${stamp}@example.com`;
+      const reg = await client.post("/api/auth/register", {
+        email,
+        password: "p7-password-12",
+        nickname,
+        termsConsent: true,
+        privacyConsent: true,
+        nontongConsent,
+        birthDate: "1990-04-04",
+      });
+      const refl = await client.post(`/api/agendas/${agendaKey}/reflections`, { body });
+      return { client, email, userId: reg.json?.user?.id || null, postId: refl.json?.reflection?.id || null, status: refl.status };
+    };
+    const bodyA = "신고·숨김·복원 흐름 검증용 사색 글입니다. 신고 대상 글 A의 본문입니다.";
+    const posterA = await registerPoster("a", "신고대상작성자", true, "part2", bodyA);
+    const posterB = await registerPoster("b", "신고자둘", false, "part2", "신고자 B의 사색 글입니다. 베일 해제용 글입니다.");
+    const posterC = await registerPoster("c", "논총후보작성자셋", true, "part2", "논총 후보 페이지네이션 검증용 사색 글 C입니다.");
+    const posterD = await registerPoster("d", "논총후보작성자넷", true, "part2", "논총 후보 페이지네이션 검증용 사색 글 D입니다.");
+    const posterE = await registerPoster("e", "논총후보작성자다섯", true, "part2", "논총 후보 페이지네이션 검증용 사색 글 E입니다.");
+
+    // 신고 데이터: 같은 대상 글에 대한 중복 신고 2건(사건 1건) + 대댓글 신고 1건
+    const rep1 = await posterB.client.post("/api/reports", { targetType: "post", targetId: posterA.postId, reason: "스팸·홍보 글이에요" });
+    const rep2 = await posterB.client.post("/api/reports", { targetType: "post", targetId: posterA.postId, reason: "부적절한 표현이 있어요" });
+    const report1Id = rep1.json?.report?.id || null;
+    const report2Id = rep2.json?.report?.id || null;
+    const replyRes = await posterB.client.post(`/api/posts/${posterA.postId}/replies`, { body: "신고 대상 대댓글입니다. 숨김·복원 검증용 대댓글입니다." });
+    const replyId = replyRes.json?.reply?.id || null;
+    const repReply1 = await posterA.client.post("/api/reports", { targetType: "reply", targetId: replyId, reason: "개인정보가 포함됐어요" });
+    const replyReport1Id = repReply1.json?.report?.id || null;
+
+    // 1) 권한: 마스터 전용(비로그인 401, 일반 회원 403)
+    const anon = new Client(baseUrl);
+    const guestReports = await anon.get("/api/master/reports");
+    const memberReports = await posterA.client.get("/api/master/reports");
+    const guestMetrics = await anon.get("/api/master/metrics");
+    const memberMetrics = await posterA.client.get("/api/master/metrics");
+    const guestAction = await anon.post(`/api/master/reports/${report1Id}/action`, { action: "dismiss" });
+    const memberAction = await posterA.client.post(`/api/master/reports/${report1Id}/action`, { action: "dismiss" });
+    check(
+      "PR #7 auth: reports/metrics/action are master-only (guest 401, member 403)",
+      mLogin.status === 200 && !!masterId &&
+        rep1.status === 201 && rep2.status === 201 && replyRes.status === 201 && repReply1.status === 201 &&
+        guestReports.status === 401 && memberReports.status === 403 &&
+        guestMetrics.status === 401 && memberMetrics.status === 403 &&
+        guestAction.status === 401 && memberAction.status === 403,
+      `login=${mLogin.status} rep=${rep1.status}/${rep2.status}/${replyRes.status}/${repReply1.status} reports=${guestReports.status}/${memberReports.status} metrics=${guestMetrics.status}/${memberMetrics.status} action=${guestAction.status}/${memberAction.status}`
+    );
+
+    // 2) 목록: 필터·페이지네이션·불필요한 개인정보 미포함
+    const listAll = await master.get("/api/master/reports?limit=200");
+    const allReports = listAll.json?.reports || [];
+    const postReports = allReports.filter((r) => r.targetId === posterA.postId);
+    const replyReports = allReports.filter((r) => r.targetId === replyId);
+    const item1 = postReports.find((r) => r.id === report1Id);
+    check(
+      "PR #7 reports: master lists reports with target context, no reporter PII or email",
+      listAll.status === 200 &&
+        postReports.length === 2 &&
+        replyReports.length === 1 &&
+        !!item1 &&
+        item1.status === "received" &&
+        item1.targetType === "post" &&
+        item1.reason === "스팸·홍보 글이에요" &&
+        Object.keys(item1).sort().join(",") === "createdAt,id,reason,status,target,targetId,targetType" &&
+        item1.target &&
+        item1.target.exists === true &&
+        item1.target.hidden === false &&
+        item1.target.body === bodyA &&
+        item1.target.authorNickname === "신고대상작성자" &&
+        item1.target.agendaKey === "part2" &&
+        item1.target.agendaTitle === "2부 성과 사회와 프레카리아트" &&
+        typeof listAll.json.total === "number" &&
+        listAll.json.limit === 200 && listAll.json.offset === 0 &&
+        !listAll.text.includes(posterB.email) &&
+        !listAll.text.includes(posterA.email) &&
+        !listAll.text.includes("@example.com") &&
+        !listAll.text.includes("reporter"),
+      `status=${listAll.status} postReports=${postReports.length} replyReports=${replyReports.length} item=${JSON.stringify(item1)} total=${listAll.json?.total} raw=${listAll.text.slice(0, 240)}`
+    );
+
+    const byStatus = await master.get("/api/master/reports?status=received&limit=200");
+    const byReason = await master.get(`/api/master/reports?reason=${encodeURIComponent("스팸·홍보 글이에요")}&limit=200`);
+    const byBadStatus = await master.get("/api/master/reports?status=bogus");
+    const page1 = await master.get("/api/master/reports?limit=1&offset=0");
+    const page2 = await master.get("/api/master/reports?limit=1&offset=1");
+    const capped = await master.get("/api/master/reports?limit=999&offset=-5");
+    const fallback = await master.get("/api/master/reports?limit=abc&offset=xyz");
+    check(
+      "PR #7 reports: status/reason filters and pagination (limit cap 200, offset clamp, invalid → default)",
+      byStatus.status === 200 &&
+        (byStatus.json?.reports || []).every((r) => r.status === "received") &&
+        (byStatus.json?.reports || []).some((r) => r.id === report1Id) &&
+        byReason.status === 200 &&
+        (byReason.json?.reports || []).length >= 1 &&
+        (byReason.json?.reports || []).every((r) => r.reason === "스팸·홍보 글이에요") &&
+        (byReason.json?.reports || []).some((r) => r.id === report1Id) &&
+        !(byReason.json?.reports || []).some((r) => r.id === report2Id) &&
+        byBadStatus.status === 400 &&
+        page1.status === 200 && (page1.json?.reports || []).length === 1 && page1.json?.limit === 1 && page1.json?.offset === 0 &&
+        page1.json?.hasMore === (page1.json?.total > 1) &&
+        page2.status === 200 && (page2.json?.reports || []).length === (page2.json?.total > 1 ? 1 : 0) &&
+        page2.json?.offset === 1 &&
+        (page2.json?.reports?.[0]?.id || null) !== (page1.json?.reports?.[0]?.id || null) &&
+        capped.status === 200 && capped.json?.limit === 200 && capped.json?.offset === 0 &&
+        fallback.status === 200 && fallback.json?.limit === 50 && fallback.json?.offset === 0,
+      `status=${byStatus.status} reason=${byReason.status}/${(byReason.json?.reports || []).length} bad=${byBadStatus.status} p1=${page1.status}/${page1.json?.reports?.length} p2=${page2.status}/${page2.json?.reports?.length} capped=${capped.json?.limit}/${capped.json?.offset} fallback=${fallback.json?.limit}/${fallback.json?.offset}`
+    );
+
+    // 3) 열람 감사 로그: 마스터 id + 필터/건수만 남고 본문·이메일 없음
+    const readDb = () => {
+      const conn = new DatabaseSync(dbPath);
+      conn.exec("PRAGMA busy_timeout = 5000;");
+      return conn;
+    };
+    const viewedDb = readDb();
+    const viewedRows = viewedDb.prepare("SELECT user_id, detail FROM events WHERE type = 'master_reports_viewed'").all();
+    viewedDb.close();
+    const viewedDetail = viewedRows.map((r) => String(r.detail || "")).join("\n");
+    check(
+      "PR #7 audit: report list views are logged with master id and no body/email",
+      viewedRows.length >= 1 &&
+        viewedRows.every((r) => r.user_id === masterId) &&
+        !viewedDetail.includes(bodyA) &&
+        !viewedDetail.includes("@example.com") &&
+        viewedDetail.includes("status_filter") &&
+        viewedDetail.includes("reason_filtered"),
+      `rows=${viewedRows.length} detail=${viewedDetail.slice(0, 300)}`
+    );
+
+    // 4) 숨김(hide): 대상 글 숨김 + 같은 대상 접수 신고 2건 일괄 hidden + 감사 로그
+    const hideRes = await master.post(`/api/master/reports/${report1Id}/action`, { action: "hide" });
+    const afterHideDb = readDb();
+    const hiddenPostRow = afterHideDb.prepare("SELECT hidden_at, hidden_by FROM posts WHERE id = ?").get(posterA.postId);
+    const hiddenReportRows = afterHideDb.prepare("SELECT id, status FROM reports WHERE target_type = 'post' AND target_id = ? ORDER BY id").all(posterA.postId);
+    const hideAudit = afterHideDb.prepare("SELECT user_id, detail FROM events WHERE type = 'master_report_action' ORDER BY created_at DESC, rowid DESC LIMIT 1").get();
+    afterHideDb.close();
+    const hideAuditText = String(hideAudit?.detail || "");
+    const visibleAfterHide = await posterB.client.get("/api/agendas/part2");
+    const listedAfterHide = (visibleAfterHide.json?.posts || []).some((p) => p.id === posterA.postId);
+    check(
+      "PR #7 action hide: hides target post, transitions all received reports on same target, logs audit",
+      hideRes.status === 200 &&
+        hideRes.json?.report?.status === "hidden" &&
+        hideRes.json?.target?.hidden === true &&
+        hideRes.json?.affectedReports === 2 &&
+        !!hiddenPostRow && typeof hiddenPostRow.hidden_at === "string" && hiddenPostRow.hidden_by === "admin" &&
+        hiddenReportRows.length === 2 && hiddenReportRows.every((r) => r.status === "hidden") &&
+        !!hideAudit && hideAudit.user_id === masterId &&
+        hideAuditText.includes('"action":"hide"') &&
+        hideAuditText.includes('"affected_reports":2') &&
+        !hideAuditText.includes(bodyA) && !hideAuditText.includes("@example.com") &&
+        visibleAfterHide.status === 200 && !listedAfterHide,
+      `hide=${hideRes.status} body=${hideRes.text.slice(0, 240)} postRow=${JSON.stringify(hiddenPostRow)} reports=${JSON.stringify(hiddenReportRows)} audit=${hideAuditText} listedAfterHide=${listedAfterHide}`
+    );
+
+    // 5) 복원(restore): 숨김 해제 + hidden 신고 → dismissed + 감사 로그
+    const restoreRes = await master.post(`/api/master/reports/${report1Id}/action`, { action: "restore" });
+    const afterRestoreDb = readDb();
+    const restoredPostRow = afterRestoreDb.prepare("SELECT hidden_at, hidden_by FROM posts WHERE id = ?").get(posterA.postId);
+    const restoredReportRows = afterRestoreDb.prepare("SELECT id, status FROM reports WHERE target_type = 'post' AND target_id = ? ORDER BY id").all(posterA.postId);
+    const restoreAudit = afterRestoreDb.prepare("SELECT user_id, detail FROM events WHERE type = 'master_report_action' ORDER BY created_at DESC, rowid DESC LIMIT 1").get();
+    afterRestoreDb.close();
+    const visibleAfterRestore = await posterB.client.get("/api/agendas/part2");
+    const listedAfterRestore = (visibleAfterRestore.json?.posts || []).some((p) => p.id === posterA.postId);
+    check(
+      "PR #7 action restore: unhides target post, hidden reports → dismissed, logs audit",
+      restoreRes.status === 200 &&
+        restoreRes.json?.report?.status === "dismissed" &&
+        restoreRes.json?.target?.hidden === false &&
+        restoreRes.json?.affectedReports === 2 &&
+        !!restoredPostRow && restoredPostRow.hidden_at === null && restoredPostRow.hidden_by === null &&
+        restoredReportRows.length === 2 && restoredReportRows.every((r) => r.status === "dismissed") &&
+        !!restoreAudit && restoreAudit.user_id === masterId &&
+        String(restoreAudit.detail || "").includes('"action":"restore"') &&
+        listedAfterRestore,
+      `restore=${restoreRes.status} body=${restoreRes.text.slice(0, 240)} postRow=${JSON.stringify(restoredPostRow)} reports=${JSON.stringify(restoredReportRows)} listedAfterRestore=${listedAfterRestore}`
+    );
+
+    // 6) 기각(dismiss) + 상태 전이 오류(409)·잘못된 action(400)·없는 신고(404)
+    const dismissRes = await master.post(`/api/master/reports/${replyReport1Id}/action`, { action: "dismiss" });
+    const restoreAgain = await master.post(`/api/master/reports/${report1Id}/action`, { action: "restore" });
+    const badAction = await master.post(`/api/master/reports/${report1Id}/action`, { action: "delete" });
+    const missingReport = await master.post("/api/master/reports/no-such-report/action", { action: "dismiss" });
+    const afterDismissDb = readDb();
+    const dismissedReplyReport = afterDismissDb.prepare("SELECT status FROM reports WHERE id = ?").get(replyReport1Id);
+    const replyRowAfterDismiss = afterDismissDb.prepare("SELECT hidden_at FROM replies WHERE id = ?").get(replyId);
+    const dismissAudit = afterDismissDb.prepare("SELECT user_id, detail FROM events WHERE type = 'master_report_action' ORDER BY created_at DESC, rowid DESC LIMIT 1").get();
+    afterDismissDb.close();
+    check(
+      "PR #7 action dismiss: dismisses reply report without hiding the reply; invalid/conflicting transitions rejected",
+      dismissRes.status === 200 &&
+        dismissRes.json?.report?.status === "dismissed" &&
+        dismissRes.json?.affectedReports === 1 &&
+        dismissedReplyReport?.status === "dismissed" &&
+        replyRowAfterDismiss && replyRowAfterDismiss.hidden_at === null &&
+        !!dismissAudit && dismissAudit.user_id === masterId &&
+        String(dismissAudit.detail || "").includes('"action":"dismiss"') &&
+        restoreAgain.status === 409 && badAction.status === 400 && missingReport.status === 404,
+      `dismiss=${dismissRes.status}/${dismissRes.json?.report?.status} replyHiddenAt=${replyRowAfterDismiss?.hidden_at} restoreAgain=${restoreAgain.status} badAction=${badAction.status} missing=${missingReport.status}`
+    );
+
+    // 7) 대댓글 숨김·복원 경로: 새 신고 → hide → restore
+    const repReply2 = await posterA.client.post("/api/reports", { targetType: "reply", targetId: replyId, reason: "부적절한 표현이 있어요" });
+    const replyReport2Id = repReply2.json?.report?.id || null;
+    const replyHideRes = await master.post(`/api/master/reports/${replyReport2Id}/action`, { action: "hide" });
+    const afterReplyHideDb = readDb();
+    const replyRowHidden = afterReplyHideDb.prepare("SELECT hidden_at FROM replies WHERE id = ?").get(replyId);
+    afterReplyHideDb.close();
+    const visibleAfterReplyHide = await posterB.client.get("/api/agendas/part2");
+    const postAfterReplyHide = (visibleAfterReplyHide.json?.posts || []).find((p) => p.id === posterA.postId);
+    const replyListedAfterHide = !!(postAfterReplyHide && (postAfterReplyHide.replies || []).some((rr) => rr.id === replyId));
+    const replyRestoreRes = await master.post(`/api/master/reports/${replyReport2Id}/action`, { action: "restore" });
+    const afterReplyRestoreDb = readDb();
+    const replyRowRestored = afterReplyRestoreDb.prepare("SELECT hidden_at FROM replies WHERE id = ?").get(replyId);
+    const replyReportRow = afterReplyRestoreDb.prepare("SELECT status FROM reports WHERE id = ?").get(replyReport2Id);
+    afterReplyRestoreDb.close();
+    const visibleAfterReplyRestore = await posterB.client.get("/api/agendas/part2");
+    const postAfterReplyRestore = (visibleAfterReplyRestore.json?.posts || []).find((p) => p.id === posterA.postId);
+    const replyListedAgain = !!(postAfterReplyRestore && (postAfterReplyRestore.replies || []).some((rr) => rr.id === replyId));
+    check(
+      "PR #7 action reply hide/restore: hides reply then restores it (report → dismissed)",
+      repReply2.status === 201 &&
+        replyHideRes.status === 200 && replyHideRes.json?.target?.hidden === true &&
+        !!replyRowHidden && typeof replyRowHidden.hidden_at === "string" &&
+        !replyListedAfterHide &&
+        replyRestoreRes.status === 200 && replyRestoreRes.json?.report?.status === "dismissed" &&
+        !!replyRowRestored && replyRowRestored.hidden_at === null &&
+        replyReportRow?.status === "dismissed" &&
+        replyListedAgain,
+      `rep=${repReply2.status} hide=${replyHideRes.status} hiddenAt=${replyRowHidden?.hidden_at} listedAfterHide=${replyListedAfterHide} restore=${replyRestoreRes.status} restoredAt=${replyRowRestored?.hidden_at} report=${replyReportRow?.status} listedAgain=${replyListedAgain}`
+    );
+
+    // 8) Phase T: revisit 이벤트(가입 후 7일 안 다른 날 첫 재방문 1회) — 이메일·본문 없이 기록
+    const revisitClient = new Client(baseUrl);
+    const revisitEmail = `p7-revisit-${stamp}@example.com`;
+    const revisitReg = await revisitClient.post("/api/auth/register", {
+      email: revisitEmail,
+      password: "p7-password-12",
+      nickname: "재참여검증회원",
+      termsConsent: true,
+      privacyConsent: true,
+      birthDate: "1990-04-04",
+    });
+    const revisitUserId = revisitReg.json?.user?.id || null;
+    // 가입 당일 요청은 revisit 아님
+    await revisitClient.get("/api/auth/me");
+    const revisitDb0 = readDb();
+    const revisitBefore = revisitDb0.prepare("SELECT COUNT(*) AS c FROM events WHERE type = 'revisit' AND user_id = ?").get(revisitUserId).c;
+    revisitDb0.prepare("UPDATE users SET created_at = ? WHERE id = ?").run(new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString(), revisitUserId);
+    revisitDb0.close();
+    const revisitMe = await revisitClient.get("/api/auth/me");
+    await revisitClient.get("/api/auth/me");
+    const revisitDb1 = readDb();
+    const revisitRows = revisitDb1.prepare("SELECT user_id, detail FROM events WHERE type = 'revisit' AND user_id = ?").all(revisitUserId);
+    const dupAgendaPost = revisitDb1.prepare("SELECT COUNT(*) AS c FROM events WHERE type = 'agenda_post'").get().c;
+    const dupPreorder = revisitDb1.prepare("SELECT COUNT(*) AS c FROM events WHERE type = 'preorder_interest'").get().c;
+    const existingReflectionEvents = revisitDb1.prepare("SELECT COUNT(*) AS c FROM events WHERE type = 'reflection_created' AND user_id = ?").get(posterA.userId).c;
+    const existingReplyEvents = revisitDb1.prepare("SELECT COUNT(*) AS c FROM events WHERE type = 'reply_created' AND user_id = ?").get(posterB.userId).c;
+    const existingApplicationEvents = revisitDb1.prepare("SELECT COUNT(*) AS c FROM events WHERE type = 'application_received'").get().c;
+    revisitDb1.close();
+    const revisitDetail = String(revisitRows[0]?.detail || "");
+    check(
+      "PR #7 Phase T: revisit logged once when returning within 7 days on another KST day, no email/body stored, no duplicate metric events",
+      revisitReg.status === 201 &&
+        revisitBefore === 0 &&
+        revisitMe.status === 200 &&
+        revisitRows.length === 1 &&
+        revisitDetail === JSON.stringify({ days_since_signup: 3 }) &&
+        !revisitDetail.includes(revisitEmail) &&
+        !revisitDetail.includes("@example.com") &&
+        dupAgendaPost === 0 && dupPreorder === 0 &&
+        existingReflectionEvents === 1 && existingReplyEvents === 1 && existingApplicationEvents >= 1,
+      `reg=${revisitReg.status} before=${revisitBefore} rows=${revisitRows.length} detail=${revisitDetail} dupAgendaPost=${dupAgendaPost} dupPreorder=${dupPreorder} refl=${existingReflectionEvents} reply=${existingReplyEvents} app=${existingApplicationEvents}`
+    );
+
+    // 9) Phase T 지표 집계 API (마스터 전용)
+    const metrics = await master.get("/api/master/metrics");
+    const metricsDays0 = await master.get("/api/master/metrics?days=0");
+    const metricsDaysBig = await master.get("/api/master/metrics?days=999");
+    const metricsDaysBad = await master.get("/api/master/metrics?days=abc");
+    const metricsDb = readDb();
+    const metricsAuditRows = metricsDb.prepare("SELECT user_id, detail FROM events WHERE type = 'master_metrics_viewed'").all();
+    metricsDb.close();
+    check(
+      "PR #7 metrics: master-only aggregate counts cover signup/agenda_post/revisit/preorder_interest, no emails, logs view",
+      metrics.status === 200 && metrics.json?.window?.days === 28 &&
+        typeof metrics.json?.window?.since === "string" && typeof metrics.json?.window?.until === "string" &&
+        metrics.json?.signup?.events >= 5 &&
+        metrics.json?.agenda_post?.reflections >= 5 &&
+        metrics.json?.agenda_post?.replies >= 1 &&
+        metrics.json?.agenda_post?.total === metrics.json?.agenda_post?.reflections + metrics.json?.agenda_post?.replies &&
+        metrics.json?.revisit?.users >= 1 && metrics.json?.revisit?.events >= 1 &&
+        metrics.json?.preorder_interest?.applications >= 1 &&
+        metrics.json?.withdrawal?.events >= 1 &&
+        !metrics.text.includes("@example.com") &&
+        metricsDays0.status === 200 && metricsDays0.json?.window?.days === 1 &&
+        metricsDaysBig.status === 200 && metricsDaysBig.json?.window?.days === 365 &&
+        metricsDaysBad.status === 200 && metricsDaysBad.json?.window?.days === 28 &&
+        metricsAuditRows.length >= 1 && metricsAuditRows.every((r) => r.user_id === masterId),
+      `metrics=${metrics.status} window=${JSON.stringify(metrics.json?.window)} signup=${JSON.stringify(metrics.json?.signup)} agenda=${JSON.stringify(metrics.json?.agenda_post)} revisit=${JSON.stringify(metrics.json?.revisit)} pre=${JSON.stringify(metrics.json?.preorder_interest)} wd=${JSON.stringify(metrics.json?.withdrawal)} days0=${metricsDays0.json?.window?.days} big=${metricsDaysBig.json?.window?.days} bad=${metricsDaysBad.json?.window?.days} audit=${metricsAuditRows.length}`
+    );
+
+    // 10) 논총 후보 페이지네이션(PR #6 인스팅트 참고 반영): limit 기본 50·최대 200, offset, total/hasMore
+    const anthAll = await master.get("/api/master/anthology/candidates?limit=200");
+    const anthTotal = anthAll.json?.total ?? -1;
+    const anthPageA = await master.get("/api/master/anthology/candidates?limit=2&offset=0");
+    const anthPageB = await master.get("/api/master/anthology/candidates?limit=2&offset=2");
+    const anthEnd = await master.get(`/api/master/anthology/candidates?limit=200&offset=${anthTotal}`);
+    const anthCap = await master.get("/api/master/anthology/candidates?limit=999");
+    const anthZero = await master.get("/api/master/anthology/candidates?limit=0");
+    const anthBad = await master.get("/api/master/anthology/candidates?limit=abc&offset=-3");
+    const anthIdsA = (anthPageA.json?.candidates || []).map((c) => c.postId);
+    const anthIdsB = (anthPageB.json?.candidates || []).map((c) => c.postId);
+    const anthSample = (anthAll.json?.candidates || []).find((c) => c.postId === posterC.postId);
+    const anthAuditDb = readDb();
+    const anthAuditRows = anthAuditDb.prepare("SELECT user_id, detail FROM events WHERE type = 'anthology_candidates_viewed' ORDER BY created_at DESC, rowid DESC LIMIT 3").all();
+    anthAuditDb.close();
+    check(
+      "PR #7 anthology pagination: limit/offset/total/hasMore work with caps and keep item shape (default 50, max 200)",
+      anthAll.status === 200 && anthTotal >= 4 &&
+        anthAll.json?.limit === 200 && anthAll.json?.offset === 0 && anthAll.json?.hasMore === false &&
+        (anthPageA.json?.candidates || []).length === 2 && anthPageA.json?.limit === 2 && anthPageA.json?.offset === 0 && anthPageA.json?.total === anthTotal && anthPageA.json?.hasMore === (anthTotal > 2) &&
+        (anthPageB.json?.candidates || []).length === Math.min(2, Math.max(0, anthTotal - 2)) && anthPageB.json?.offset === 2 && anthPageB.json?.hasMore === (anthTotal > 4) &&
+        anthIdsA.every((id) => !anthIdsB.includes(id)) &&
+        (anthEnd.json?.candidates || []).length === 0 && anthEnd.json?.hasMore === false &&
+        anthCap.json?.limit === 200 && anthZero.json?.limit === 1 && anthBad.json?.limit === 50 && anthBad.json?.offset === 0 &&
+        !!anthSample &&
+        Object.keys(anthSample).sort().join(",") === "agendaKey,agendaTitle,authorNickname,body,createdAt,nontongConsentedAt,postId" &&
+        anthAuditRows.length >= 1 && anthAuditRows.every((r) => r.user_id === masterId) &&
+        String(anthAuditRows[0]?.detail || "").includes("total"),
+      `all=${anthAll.status} total=${anthTotal} A=${anthIdsA.length} B=${anthIdsB.length} hasMoreA=${anthPageA.json?.hasMore} end=${(anthEnd.json?.candidates || []).length} cap=${anthCap.json?.limit} zero=${anthZero.json?.limit} bad=${anthBad.json?.limit}/${anthBad.json?.offset} sample=${JSON.stringify(anthSample)}`
     );
   }
 

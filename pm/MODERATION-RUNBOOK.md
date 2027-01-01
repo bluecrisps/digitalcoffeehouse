@@ -1,7 +1,7 @@
 # 디지털 커피하우스 MVP — 신고·임시조치 운영 런북 (초안)
 
 > **상태: 초안(DRAFT) · 외부 법률 검토 대기** — 이 문서는 법률 자문이 아니며 법적 확정 절차가 아니다. 공개 출시 승인(`APPROVED`)이 아니다.
-> 작성일: 2027-01-01 (Asia/Seoul) / 기준 코드: `server/server.js`·`app.js` (2027-01-01 `main` `558769f`, PR #5 머지 커밋)
+> 작성일: 2027-01-01 (Asia/Seoul) / 갱신: 2027-01-02 PR #7 반영 / 기준 코드: `server/server.js`·`app.js` (2027-01-02 `main` `8d40e16`, PR #6 머지 커밋 + PR #7 브랜치)
 > 근거 문서: `compliance/RETENTION-POLICY.md`, `compliance/COMPLIANCE-REVIEW.md` §6·CMP-R07, `compliance/TERMS-DRAFT.md` 제6조, `compliance/LEGAL-REVIEW-QUESTIONS.md` Q6, 셋톡 방 뮤즈 PR #6 문구 체크리스트(#1339)
 > 표기 규칙: **[사실]** = 코드·스키마로 확인됨 / **[수동]** = 코드가 없어 운영자가 직접 하는 절차 / **[제안·미확정]** = PM·법률 확정 필요.
 > **⚠️ 기한·기준 숫자(§2.4·§3.3·§5.1 등)는 모두 [제안·미확정]이다. 법률 검토와 PM 확정 전에는 회원 안내 문구에 처리 기한을 약속으로 쓰지 않는다.**
@@ -14,13 +14,13 @@
 
 | 단계 | 구현됨 (자동) **[사실]** | 구현되지 않음 → 수동 절차 **[수동]** |
 |---|---|---|
-| 1. 신고 접수 | 회원이 해제된 공론장에서 글·대댓글 신고 → `reports` 1행(`status='received'`) 저장, 응답에 신고 수 비노출 | 신고 유형별 자동 분류, 중복 신고 병합·차단, 운영자 알림(메일·푸시), 신고 목록 조회 API·화면 |
-| 2. 임시조치(숨김) | `PATCH /api/admin/posts/:postId/hide`(사색), `PATCH /api/admin/replies/:replyId/hide`(대댓글) + `X-Admin-Token` → `hidden_at` 기록, 공개 목록에서 제외. 행은 보존 | 임시조치와 영구 삭제의 구분, 자동 만료·자동 복원, 복원(unhide) API, 숨김 사유·행위자 기록 필드 |
+| 1. 신고 접수 | 회원이 해제된 공론장에서 글·대댓글 신고 → `reports` 1행(`status='received'`) 저장, 응답에 신고 수 비노출. 마스터 전용 목록 API `GET /api/master/reports`(상태·사유 필터, `limit`/`offset`, 신고자 정보·이메일 미포함)와 MY 화면의 **신고·임시조치 관리** 섹션 | 신고 유형별 자동 분류, 중복 신고 병합·차단(자동), 운영자 알림(메일·푸시) |
+| 2. 임시조치(숨김) | `PATCH /api/admin/posts/:postId/hide`(사색), `PATCH /api/admin/replies/:replyId/hide`(대댓글) + `X-Admin-Token`, 마스터 전용 `POST /api/master/reports/:reportId/action` `{action:"hide"}` → `hidden_at` 기록, 같은 대상의 접수 신고를 모두 `hidden`으로 전이, 공개 목록에서 제외. 행은 보존 | 임시조치와 영구 삭제의 구분(별도 상태), 자동 만료·자동 복원, 숨김 사유 입력 필드(`reports`에 메모 컬럼 없음) |
 | 3. 통지·소명 | 없음 (SMTP는 비밀번호 재설정·마스터 이메일 인증에만 사용) | 작성자 통지(이메일 수동 발송), 신고자 결과 통지, 이의신청 접수·기록 |
-| 4. 재개·삭제 결정 | 없음 (`reports.status`를 읽거나 바꾸는 코드 없음) | 상태 전이(`received → hidden/dismissed`) SQL 직접 실행, 복원 SQL, 삭제 확정, 운영 기록표 작성 |
-| 5. 기록 보관 | 탈퇴 시 `reports.reporter_id=NULL, reason=''` 익명화, 이벤트 로그의 `user_id` NULL 처리. 만료 정리 배치(`cleanupExpiredRecords`)는 `reports`·`events`를 **건드리지 않음** | 보관 기간 확정·만료 파기(§5, [제안·미확정]), 열람 로그, 접근 권한 제한(앱 수준 없음) |
+| 4. 재개·삭제 결정 | 마스터 전용 상태 전이 API `POST /api/master/reports/:reportId/action` `{action:"hide"|"dismiss"|"restore"}`(접수→숨김→종결, 기각·복원) + MY 화면의 처리 버튼. 모든 전이는 `events`(`master_report_action`)에 감사 로그 | 삭제 확정(행 삭제·본문 비움, §4.3 수동 SQL), 상태 전이와 분리된 결정 사유 메모 저장 |
+| 5. 기록 보관 | 탈퇴 시 `reports.reporter_id=NULL, reason=''` 익명화, 이벤트 로그의 `user_id` NULL 처리. 관리자 화면·API는 마스터 세션 전용이고 열람·조치마다 감사 로그(`master_reports_viewed`·`master_report_action`)를 남김(본문·이메일 제외). 만료 정리 배치(`cleanupExpiredRecords`)는 `reports`·`events`를 **건드리지 않음** | 보관 기간 확정·만료 파기(§5, [제안·미확정]) |
 
-> 관리자 화면(신고 목록·상태 변경 UI)과 `reports.status` 전이 코드는 **아직 없다.** PR #7(관리자 화면 + Phase T 지표)은 별도 작업이며, 이 문서는 PR #6 시점의 실제 코드 기준이다.
+> 2027-01-02 PR #7에서 마스터 전용 신고 목록·조치 API(`GET /api/master/reports`, `POST /api/master/reports/:reportId/action`)와 MY 화면의 **신고·임시조치 관리** 섹션(마스터 계정에만 표시)이 추가됐다. 상태값은 SPEC의 `received`/`hidden`/`dismissed`를 그대로 쓴다. 작성자 통지·이의신청·영구 삭제 확정은 여전히 수동 절차다(§3·§4.3).
 
 ---
 
@@ -83,9 +83,23 @@
 - 이 등급·목표는 **운영 내부 기준**이며 회원에게 기한을 약속하는 문구로 쓰지 않는다. **[제안·미확정]**
 - 접수 기준의 법적 근거(정보통신망법상 게시판 운영 의무 등)는 외부 법률 검토로 확정한다(`LEGAL-REVIEW-QUESTIONS.md` Q6).
 
-### 1.5 신고 목록 확인 (DB 수동 조회) **[수동]**
+### 1.5 신고 목록 확인 — 마스터 API·화면 **[사실]**, DB 수동 조회 **[수동]**
 
-신고 목록 API·관리자 화면이 없으므로 **운영자가 서버의 DB를 직접 조회**한다. 조회 전 서버를 중단하거나 백업본 사본에서 먼저 확인한다(`pm/DEPLOYMENT-RUNBOOK.md` §3·§6). `sqlite3` CLI 예시:
+**마스터 전용 API** `GET /api/master/reports` (로그인 세션, 마스터만: 비로그인 `401`, 일반 회원 `403`). MY 화면의 **신고·임시조치 관리** 섹션(`#admin-reports`, 마스터 계정에만 표시)이 같은 API를 사용한다. **[사실]**
+
+| 항목 | 동작 |
+|---|---|
+| 상태 필터 `status` | `received`(접수) / `hidden`(임시조치=숨김) / `dismissed`(종결=기각·복원). 그 외 값은 `400` |
+| 사유 필터 `reason` | 저장된 사유 문자열과 **정확히 일치**(예: `개인정보가 포함됐어요`). 500자 초과 `400` |
+| 페이지네이션 | `limit` 기본 50·최대 200, `offset` 기본 0. 숫자가 아니면 기본값, 범위 밖은 경계값으로 보정 |
+| 정렬 | 최신 접수 순(`created_at DESC, id DESC`) |
+| 응답 항목 | `id`·`targetType`·`targetId`·`reason`·`status`·`createdAt` + `target`(대상 글·대댓글의 `exists`·`hidden`·`hiddenBy`·`body`·`authorNickname`·`agendaKey`·`agendaTitle`·`postId`·`parentHidden`·`createdAt`) |
+| 개인정보 | **신고자 id·닉네임·이메일과 작성자 이메일은 응답에 넣지 않는다.** 작성자 표시는 현재 닉네임(탈퇴 시 「탈퇴한 회원」)만 |
+| 열람 감사 로그 | 조회할 때마다 `events`에 `master_reports_viewed`(마스터 user_id, `count`·`total`·`limit`·`offset`·`status_filter`·`reason_filtered`) 기록. 본문·이메일·필터 원문은 넣지 않음 |
+| 응답 메타 | `total`·`limit`·`offset`·`hasMore` |
+
+- 같은 대상에 신고가 여러 건이면 **하나의 사건으로 묶어** 처리한다. 목록에는 신고 행마다 1건씩 표시되지만, 조치 API는 같은 대상의 같은 상태 신고를 일괄 전이한다(§4.1). **[사실 — `handleMasterReportAction`]**
+- 아래 DB 수동 조회는 API·화면을 쓸 수 없을 때의 보조 수단이다(서버 중단·백업 사본에서 먼저 확인 — `pm/DEPLOYMENT-RUNBOOK.md` §3·§6). `sqlite3` CLI 예시:
 
 ```sql
 -- 1) 미처리 신고를 대상별로 묶어 보기 (중복 신고 병합 기준: 같은 target_type + target_id = 사건 1건)
@@ -119,8 +133,8 @@ WHERE r.id = '<대상 id>';
 ```
 
 - **닉네임·이메일은 SQL로 읽을 수 없다.** 개인정보 암호화 이후 `users.email`·`users.nickname`·`users.email_enc`·`users.nickname_enc`에는 AES-256-GCM 암호문(`enc:v1:…`)이 들어 있다. 작성자·신고자 연락처가 필요하면 **마스터 로그인 세션으로 `GET /api/master/members`** 를 호출해 평문 닉네임·이메일을 대조한다(마스터만 가능). **[사실]**
-- 같은 대상에 신고가 여러 건이면 **하나의 사건으로 묶어** 처리한다(§1.5 2번 쿼리). 병합은 코드가 아니라 운영자의 판단이다. **[수동]**
-- 조회 사실은 §7 운영 기록표에 남긴다(누가·언제·무엇을).
+- 같은 대상에 신고가 여러 건이면 **하나의 사건으로 묶어** 처리한다(§1.5 2번 쿼리). 조치 API는 이 묶음을 자동으로 함께 전이하지만, 병합 자체는 코드가 아니라 운영자의 판단이다. **[수동]**
+- 조회 사실은 §7 운영 기록표에 남긴다(누가·언제·무엇을). API 조회는 `master_reports_viewed` 이벤트로도 자동 기록된다(본문·이메일 없음). **[사실]**
 
 ---
 
@@ -128,16 +142,19 @@ WHERE r.id = '<대상 id>';
 
 ### 2.1 구현된 조치 API **[사실]**
 
-`ADMIN_TOKEN` 환경변수와 `X-Admin-Token` 요청 헤더를 쓴다. 토큰 값은 문서·화면·로그에 남기지 않는다. 마스터 세션과는 별개다.
+`ADMIN_TOKEN` 환경변수와 `X-Admin-Token` 요청 헤더를 쓰는 숨김 API와, 마스터 로그인 세션(마스터만 — 비로그인 `401`, 일반 회원 `403`)으로 쓰는 신고 조치 API가 있다. 두 권한은 별개다.
 
-| 조치 | 엔드포인트 | 헤더 | 동작 |
+| 조치 | 엔드포인트 | 인증 | 동작 |
 |---|---|---|---|
 | 사색 글 숨김 | `PATCH /api/admin/posts/:postId/hide` | `X-Admin-Token: <ADMIN_TOKEN>` | `posts.hidden_at = COALESCE(hidden_at, now)`(이미 숨김이면 최초 시각 유지), `posts.hidden_by = 'admin'`. 응답 `200 { post: { id, hidden: true } }` |
 | 대댓글 숨김 | `PATCH /api/admin/replies/:replyId/hide` | `X-Admin-Token: <ADMIN_TOKEN>` | `replies.hidden_at = COALESCE(hidden_at, now)`. 응답 `200 { reply: { id, hidden: true } }`. **`replies`에는 `hidden_by` 컬럼이 없다** |
+| 신고 숨김(임시조치) | `POST /api/master/reports/:reportId/action` `{action:"hide"}` | 마스터 로그인 세션 | `report.status`가 `received`일 때만 허용(그 외 `409`). 대상을 숨기고(`posts.hidden_by='admin'`), 같은 대상의 `received` 신고를 모두 `hidden`으로 전이. 응답 `{ ok, action, report:{id,status:"hidden"}, target:{type,id,hidden:true}, affectedReports }` |
+| 신고 기각 | 같은 엔드포인트 `{action:"dismiss"}` | 마스터 로그인 세션 | `received` 신고를 대상 변경 없이 `dismissed`로 전이(같은 대상의 `received` 신고 일괄) |
+| 복원(unhide) | 같은 엔드포인트 `{action:"restore"}` | 마스터 로그인 세션 | `hidden` 상태 신고의 대상이 숨김 상태일 때만 허용(이미 해제된 글·`withdraw_destroy` 글·대상 없음은 `409`). `hidden_at`을 지우고(글은 `hidden_by`도 `NULL`) `hidden` 신고를 모두 `dismissed`로 전이 |
 
 - `ADMIN_TOKEN`이 비어 있으면 `503`("관리자 토큰이 설정되지 않았습니다."), 토큰이 없거나 다르면 `401`, 대상이 없으면 `404`. **[사실]**
-- 숨김은 `POST /api/admin/...`이 아니라 `PATCH`이며 본문은 필요 없다(요청 본문이 없어도 된다).
-- 숨김 API를 호출하면 이벤트가 남는다: `admin_post_hidden`(detail = `{ post_id, agenda_key }`), `admin_reply_hidden`(detail = `{ reply_id, post_id }`). **`events.user_id`는 `NULL`이다 — 누가 눌렀는지 코드가 알지 못한다**(`ADMIN_TOKEN` 공유 비밀). **[사실]**
+- 숨김은 토큰 API 쪽은 `POST /api/admin/...`이 아니라 `PATCH`이며 본문은 필요 없다(요청 본문이 없어도 된다). 마스터 조치 API는 본문 `{action}`이 필요하고, 그 외 값은 `400`, 없는 신고는 `404`, 이미 처리된 상태와 맞지 않는 전이는 `409`다. **[사실]**
+- 토큰 숨김 API를 호출하면 이벤트가 남는다: `admin_post_hidden`(detail = `{ post_id, agenda_key }`), `admin_reply_hidden`(detail = `{ reply_id, post_id }`). **`events.user_id`는 `NULL`이다 — 누가 눌렀는지 코드가 알지 못한다**(`ADMIN_TOKEN` 공유 비밀). 마스터 조치 API는 `master_report_action`에 마스터 `user_id`와 `{report_id, action, target_type, target_id, from_status, to_status, affected_reports}`를 남긴다(본문·이메일 없음). **[사실]**
 
 ### 2.2 숨김의 효과 **[사실]**
 
@@ -153,10 +170,10 @@ WHERE r.id = '<대상 id>';
 
 코드에 "임시조치"라는 별도 상태나 자동 단계는 없다. 숨김(`hidden_at` 기록)이 곧 임시조치이며, 이후 단계는 **운영자가 수동으로** 진행하고 §7 기록표에 남긴다.
 
-1. **숨김**: §2.1의 API로 숨긴다. 숨김 직후 `reports` 행의 `status`는 여전히 `received`다 → §4.1의 SQL로 `hidden`으로 바꾼다.
+1. **숨김**: 마스터 화면의 **숨김** 버튼(`POST /api/master/reports/:reportId/action {action:"hide"}`)을 쓰면 대상 숨김과 `reports.status` `received → hidden` 전이가 한 번에 처리되고 `master_report_action`이 남는다. 토큰 숨김 API(§2.1)를 썼다면 그 뒤 `hide` 전이를 하거나 §4.1 SQL로 상태를 맞춘다. **[사실]**
 2. **작성자 통지**: §3.1의 문구로 이메일 등 통지 수단을 통해 알린다(현재는 수동).
 3. **이의신청 기간**: 작성자에게 이의를 낼 수 있는 기간을 준다(§3.3, [제안]).
-4. **복원 또는 삭제 확정**: §4의 결정. 복원은 SQL(§4.2), 삭제 확정은 숨김 유지 또는 SQL 삭제(§4.3).
+4. **복원 또는 삭제 확정**: §4의 결정. 복원은 마스터 화면의 **복원** 버튼(`action:"restore"`) 또는 §4.2 SQL, 삭제 확정은 숨김 유지 또는 §4.3 SQL 삭제. **[사실 + 수동]**
 
 **선조치 후 통지 예외 [제안·미확정]** — 다음처럼 침해가 명백하거나 긴급한 경우에는 숨김을 먼저 하고 지체 없이 작성자에게 통지한다. 나머지는 작성자 확인·소명을 먼저 들은 뒤 조치 여부를 정한다.
 - 개인정보(주민등록번호·연락처·주소·계좌 등)가 본문에 노출된 경우
@@ -235,34 +252,43 @@ WHERE r.id = '<대상 id>';
 
 ## 4. 복구·삭제 결정 및 로그
 
-### 4.1 결정 유형과 처리 **[수동]**
+### 4.1 결정 유형과 처리 **[사실 — 마스터 API] + 수동 SQL**
 
-코드에는 결정·상태 변경 기능이 없다. 아래 SQL은 **서버를 중단한 뒤 백업본 사본에서 먼저 리허설**하고(`DEPLOYMENT-RUNBOOK.md` §6), 실행 결과와 사유를 §7 기록표에 남긴다. `reports.status`에는 CHECK 제약이 없어 값은 운영 규칙으로 정한다(SPEC 값: `received`/`hidden`/`dismissed`). **[사실]**
+마스터 전용 `POST /api/master/reports/:reportId/action` `{action}` (마스터 로그인 세션 필요, MY 화면의 신고·임시조치 관리 섹션 버튼과 같은 API)이 상태 전이를 처리한다. 상태값은 SPEC의 `received`/`hidden`/`dismissed`이고, 같은 대상(`target_type`+`target_id`)의 같은 상태 신고는 일괄 전이된다. **[사실]**
 
-| 결정 | 대상 글 | `reports.status` 갱신(수동 SQL) | 비고 |
+| 결정 | 대상 글 | API (마스터 전용) | 비고 |
 |---|---|---|---|
-| **기각** (조치 없음) | 변경 없음 | `UPDATE reports SET status = 'dismissed' WHERE target_type = '<post\|reply>' AND target_id = '<대상 id>' AND status = 'received';` | 조치 없음 |
-| **임시조치(숨김)** | §2.1 API | `UPDATE reports SET status = 'hidden' WHERE target_type = '<post\|reply>' AND target_id = '<대상 id>' AND status = 'received';` | 숨김 API 호출 뒤에 실행 |
-| **복원** | §4.2 SQL | `UPDATE reports SET status = 'dismissed' WHERE target_type = '<post\|reply>' AND target_id = '<대상 id>' AND status = 'hidden';` | 결정 근거를 기록표에 남긴다 |
-| **삭제 확정(숨김 유지)** | 숨김 상태 유지 | `status = 'hidden'` 유지 | 행 보존(분쟁 대응). 본문까지 지워야 하면 §4.3 |
+| **기각** (조치 없음) | 변경 없음 | `{action:"dismiss"}` → `received` → `dismissed` | 조치 없음 |
+| **임시조치(숨김)** | 숨김(§2.1) | `{action:"hide"}` → 대상 숨김 + `received` → `hidden` | 같은 대상의 접수 신고 일괄 |
+| **복원** | 숨김 해제(§4.2) | `{action:"restore"}` → 대상 복원 + `hidden` → `dismissed` | 이미 해제된 글·`withdraw_destroy`·대상 없음은 `409` |
+| **삭제 확정(숨김 유지)** | 숨김 상태 유지 | **API 없음** | 행 보존(분쟁 대응). 본문까지 지워야 하면 §4.3 수동 SQL |
 
-> `reports`에는 처리 시각·처리자·사유 메모 컬럼이 없다. 그래서 **처리 이력은 §7 운영 기록표가 유일하다**(확정 저장 위치는 [미정]).
-
-### 4.2 복원 (임시조치 해제) — 수동 SQL **[수동]**
-
-복원(unhide) API는 없다. **[사실]** 아래 SQL로 `hidden_at`을 지운다.
+아래 SQL은 API를 쓸 수 없을 때(서버 중단·백업본 리허설·예외 조치)의 보조 수단이다. 실행 결과와 사유를 §7 기록표에 남긴다. `reports.status`에는 CHECK 제약이 없어 값은 운영 규칙으로 정한다(SPEC 값: `received`/`hidden`/`dismissed`). **[사실]**
 
 ```sql
--- 사색 글 복원
+-- 기각 (수동)
+UPDATE reports SET status = 'dismissed' WHERE target_type = '<post|reply>' AND target_id = '<대상 id>' AND status = 'received';
+-- 임시조치 상태 맞추기 (토큰 숨김 API를 쓴 경우, 수동)
+UPDATE reports SET status = 'hidden' WHERE target_type = '<post|reply>' AND target_id = '<대상 id>' AND status = 'received';
+```
+
+> `reports`에는 처리 시각·처리자·사유 메모 컬럼이 없다. 처리 시각·처리자·전이 결과는 `events`의 `master_report_action`(마스터 user_id + `report_id·action·target_type·target_id·from_status·to_status·affected_reports`)에 자동 남는다. 결정 근거 메모는 지금도 §7 운영 기록표에 남긴다(확정 저장 위치는 [미정]). **[사실 + 제안]**
+
+### 4.2 복원 (임시조치 해제) — 마스터 API 또는 수동 SQL **[사실 + 수동]**
+
+복원(unhide)은 마스터 전용 `POST /api/master/reports/:reportId/action {action:"restore"}`로 한다. 같은 대상의 `hidden` 신고를 `dismissed`로 전이하고 `master_report_action`을 남긴다. `reports`에 연결된 신고 없이 토큰 숨김 API로만 숨긴 글은 아래 SQL로 되돌린다. **[사실]**
+
+```sql
+-- 사색 글 복원 (수동)
 UPDATE posts SET hidden_at = NULL, hidden_by = NULL WHERE id = '<postId>';
 
--- 대댓글 복원 (replies에는 hidden_by 컬럼이 없다)
+-- 대댓글 복원 (수동, replies에는 hidden_by 컬럼이 없다)
 UPDATE replies SET hidden_at = NULL WHERE id = '<replyId>';
 ```
 
 - 복원 전후 확인: `SELECT id, hidden_at, hidden_by FROM posts WHERE id = '<postId>';`
-- 탈퇴 파기로 숨겨진 글(`hidden_by = 'withdraw_destroy'`, 본문 비움)은 **복원 대상이 아니다.** `hidden_by`가 `admin`인지 먼저 확인한다.
-- 복원은 자동 이벤트가 남지 않는다. 운영 기록표에 일시·담당·근거를 남긴다. **[수동]**
+- 탈퇴 파기로 숨겨진 글(`hidden_by = 'withdraw_destroy'`, 본문 비움)은 **복원 대상이 아니다.** API도 `409`로 거부한다. `hidden_by`가 `admin`인지 먼저 확인한다. **[사실]**
+- 수동 SQL 복원은 자동 이벤트가 남지 않는다. 운영 기록표에 일시·담당·근거를 남긴다. **[수동]**
 
 ### 4.3 삭제 확정 (행 삭제) **[수동 — 신중]**
 
@@ -280,14 +306,18 @@ UPDATE replies SET hidden_at = NULL WHERE id = '<replyId>';
 | 신고 접수 | `events` (`type='report_created'`) | user_id(신고자), detail `{target_type, target_id, report_id}` | 신고 사유 문자열(사유는 `reports.reason`에 있음) |
 | 사색 숨김 | `events` (`type='admin_post_hidden'`) | detail `{post_id, agenda_key}` | 행위자(`user_id`는 `NULL`), 사유, 연결된 신고 id |
 | 대댓글 숨김 | `events` (`type='admin_reply_hidden'`) | detail `{reply_id, post_id}` | 행위자(`user_id`는 `NULL`), 사유 |
-| 신고 상태 변경·복원·삭제 | — | **자동 기록 없음** | 전부 수동 기록(§7) |
+| 신고 상태 변경·복원 | `events` (`type='master_report_action'`) | user_id(마스터), detail `{report_id, action, target_type, target_id, from_status, to_status, affected_reports}` | 본문, 이메일, 신고자 정보와 자유 메모 |
 | 숨김 주체 | `posts.hidden_by='admin'` (대댓글은 컬럼 없음) | 단일 문자열 "admin" | 누가·언제·왜 |
+| 신고 목록 열람 | `events` (`type='master_reports_viewed'`) | user_id(마스터), detail `{count, total, limit, offset, status_filter, reason_filtered}` | 본문, 이메일, 필터 원문 텍스트 |
+| Phase T 지표 조회 | `events` (`type='master_metrics_viewed'`) | user_id(마스터), detail `{days}` | — |
+
+> 영구 삭제 확정(행 삭제·본문 비움)은 자동 기록이 없고 전부 수동이다(§4.3·§7).
 
 ### 4.5 열람 권한과 열람 로그 **[사실 + 제안]**
 
-- 신고·조치 기록을 앱에서 열람하는 API·화면이 없다(신고 목록 API 없음). DB 직접 조회는 서버 호스트·DB 파일에 접근할 수 있는 사람이면 가능하며, **앱 수준의 접근 제한이나 열람 로그는 없다.** **[사실]**
-- `GET /api/master/members`(평문 이메일·닉네임)는 마스터 세션만 호출할 수 있고, 호출해도 열람 이벤트를 남기지 않는다. **[사실]**
-- [제안·미확정] 운영 규칙: 신고·조치 기록 조회는 **마스터 1인으로 제한**하고, 조회할 때마다 §7 기록표에 "조회 일시·조회자·대상·사유"를 남기며, DB 파일 접근 권한(OS 파일 권한)은 배포 담당자만 갖는다. 관리자 화면(PR #7)이 생기면 이 화면의 열람 로그를 함께 남기도록 요구한다.
+- 2027-01-02 PR #7부터 신고 목록·조치·Phase T 지표는 **마스터 로그인 세션 전용** API(`GET /api/master/reports`, `POST /api/master/reports/:reportId/action`, `GET /api/master/metrics`)와 MY 화면의 마스터 전용 섹션으로 제공된다(비로그인 `401`, 일반 회원 `403`). 조회할 때마다 `master_reports_viewed`, 조치 시 `master_report_action`을 `events`에 남긴다(본문·이메일 없음). **[사실]**
+- 다만 DB 직접 조회는 서버 호스트와 DB 파일에 접근할 수 있는 사람이면 여전히 가능하다. `GET /api/master/members`(평문 이메일·닉네임)는 마스터 세션만 호출할 수 있고, 호출해도 열람 이벤트를 남기지 않는다. **[사실]**
+- [제안·미확정] 운영 규칙: 신고·조치 기록 조회는 **마스터 1인으로 제한**하고, API 밖의 DB 직접 조회는 §7 기록표에 "조회 일시·조회자·대상·사유"를 남긴다. DB 파일 접근 권한(OS 파일 권한)은 배포 담당자만 갖는다.
 
 ---
 
@@ -352,10 +382,10 @@ UPDATE replies SET hidden_at = NULL WHERE id = '<replyId>';
 
 | 뮤즈 체크리스트 영역 | 이 문서의 반영 위치 | 현행 코드 상태 | 남은 것(법률·PM 확정) |
 |---|---|---|---|
-| ① 신고 접수 — 사유 분류(욕설·비방, 개인정보 노출, 저작권, 스팸·광고, 기타), 신고자·대상·접수 시각 기록, 중복 병합 기준, 접수 확인 안내(기한 약속 금지) | §1.1~§1.5, §3.2 | 선택지 5개(저작권 선택지 없음) **[사실]**, 4개 분류로 대응표 **[수동]**, 대상별 묶음 기준 SQL **[수동]**, 화면 안내 문구에 기한 없음 **[사실]** | 저작권 유형 선택지 추가 여부, 중복 병합의 자동화, 법령상 신고 접수 요건 |
-| ② 임시조치 — 단계(숨김→통지→이의신청→복원/삭제 확정), 선조치 후 통지 예외, 기간·연장 기준·자동 복원 여부 | §2.1~§2.4 | 숨김 API 2개 **[사실]**, 기간·자동 복원 없음 **[사실]**, 단계는 수동 | 임시조치 기간·연장 기준의 법적 확정, 후통지 예외의 적법성 |
+| ① 신고 접수 — 사유 분류(욕설·비방, 개인정보 노출, 저작권, 스팸·광고, 기타), 신고자·대상·접수 시각 기록, 중복 병합 기준, 접수 확인 안내(기한 약속 금지) | §1.1~§1.5, §3.2 | 선택지 5개(저작권 선택지 없음) **[사실]**, 4개 분류로 대응표 **[수동]**, 대상별 묶음 기준 SQL **[수동]**, 마스터 신고 목록 API·화면(대상별 묶어 처리) **[사실]**, 화면 안내 문구에 기한 없음 **[사실]** | 저작권 유형 선택지 추가 여부, 중복 병합의 자동화, 법령상 신고 접수 요건 |
+| ② 임시조치 — 단계(숨김→통지→이의신청→복원/삭제 확정), 선조치 후 통지 예외, 기간·연장 기준·자동 복원 여부 | §2.1~§2.4 | 숨김·복원 API(토큰 2개 + 마스터 action hide/restore, PR #7) **[사실]**, 기간·자동 복원 없음 **[사실]**, 통지·이의신청 단계는 수동 | 임시조치 기간·연장 기준의 법적 확정, 후통지 예외의 적법성 |
 | ③ 이의신청·복원 — 이의 방법·기한, 재검토 담당(마스터), 양쪽 통지 문구 | §3.3, §3.4 | 이의신청 API·폼 없음 **[사실]**, 마스터 재검토 **[수동]**, 문구 초안 | 이의신청 기한·처리 기한, 통지 문구의 법적 요건 |
-| ④ 기록·보관 — 보관 기간·파기 기준(처리방침과 일치), 접근 권한 마스터 제한, 열람 로그 | §4.4, §4.5, §5 | 기간 미확정 **[사실]**, 자동 파기 배치 없음 **[사실]**, 앱 수준 접근 제한·열람 로그 없음 **[사실]** | 기간 확정(3년·1년 제안), 접근 제한·열람 로그의 구현(PR #7 관리자 화면), 처리방침 확정본과 값 맞추기 |
+| ④ 기록·보관 — 보관 기간·파기 기준(처리방침과 일치), 접근 권한 마스터 제한, 열람 로그 | §4.4, §4.5, §5 | 기간 미확정 **[사실]**, 자동 파기 배치 없음 **[사실]**, 마스터 전용 화면·API·감사 로그(`master_reports_viewed`·`master_report_action`) 구현(PR #7) **[사실]** | 기간 확정(3년·1년 제안), 처리방침 확정본과 값 맞히기 |
 | ⑤ 문구 주의 — 초안 표기 유지, 단정 표현 금지, 정보통신망법 임시조치 절차와 실제 운영 대조 | §6 | 문서에 초안 표기 **[사실]** | 정보통신망법 제44조의2·제44조의3·제44조의12 적용 여부(Q6 회신), 실제 운영과 법령 절차의 대조는 회신 후 |
 
 ### 외부 법률 검토로 확인할 질문(초안)

@@ -781,6 +781,8 @@ const q = {
   // - u.withdrawn_at IS NULL : 탈퇴 계정 제외(탈퇴 시 withdrawUser가 nontong_consent=0으로도 덮지만 이중 방어).
   // - p.hidden_at IS NULL    : 운영자 숨김·탈퇴 파기 글 제외.
   // - 시드 샘플(seed-user-*, seed-post-*) 제외: 화면에 「예시 글」로 표시되는 예시 데이터이므로 발행 대상이 아닙니다.
+  // - 페이지네이션(2027-01-02 PR #7): limit(기본 50·최대 200)/offset은 핸들러가 검증해 넘깁니다.
+  //   동의 철회 이력(nontong_consented_at을 NULL로 지우는 현행) 보관 여부는 법무/PM 확정 전이라 스키마를 바꾸지 않습니다.
   anthologyCandidates: db.prepare(
     `SELECT p.id, p.agenda_key, p.body, p.created_at,
             u.nickname AS author_nickname, u.nickname_enc AS author_nickname_enc,
@@ -791,7 +793,18 @@ const q = {
        AND u.withdrawn_at IS NULL
        AND p.user_id NOT LIKE 'seed-user-%'
        AND p.id NOT LIKE 'seed-post-%'
-     ORDER BY p.created_at ASC, p.rowid ASC`
+     ORDER BY p.created_at ASC, p.rowid ASC
+     LIMIT ? OFFSET ?`
+  ),
+  // 페이지네이션 total 계산용: anthologyCandidates와 같은 WHERE 조건을 유지해야 합니다.
+  anthologyCandidatesCount: db.prepare(
+    `SELECT COUNT(*) AS c
+     FROM posts p JOIN users u ON u.id = p.user_id
+     WHERE p.hidden_at IS NULL
+       AND u.nontong_consent = 1
+       AND u.withdrawn_at IS NULL
+       AND p.user_id NOT LIKE 'seed-user-%'
+       AND p.id NOT LIKE 'seed-post-%'`
   ),
   ownPostsForWithdrawal: db.prepare(
     `SELECT id, agenda_key, body, created_at FROM posts
@@ -1194,6 +1207,39 @@ function createSessionCookie(userId) {
   return sessionCookieHeader(token, Math.floor(SESSION_TTL_MS / 1000));
 }
 
+// Phase T 핵심 지표(2027-01-02 PR #7): 재참여(revisit).
+// 정의: 가입 시각으로부터 7일(168시간) 안, 가입일과 다른 날(KST)에 처음 돌아온 인증 요청을
+// 사용자당 1회 `revisit` 이벤트로 기록합니다. 기존 `login` 이벤트는 실제 재로그인만 남고
+// 7일 세션 쿠키로 돌아온 방문은 남지 않으므로, 세션 인증 시점(getSessionUser)에서 판정합니다.
+// 개인정보 최소화: user_id와 경과 일수(days_since_signup)만 남기고 이메일·IP·본문은 저장하지 않습니다.
+const REVISIT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const REVISIT_KST_OFFSET_MS = 9 * 60 * 60 * 1000;
+const revisitLoggedCache = new Set(); // 같은 프로세스에서 사용자당 DB 조회를 1회로 줄이기 위한 캐시
+function kstDayNumber(ms) {
+  return Math.floor((ms + REVISIT_KST_OFFSET_MS) / (24 * 60 * 60 * 1000));
+}
+function maybeLogRevisit(userRow) {
+  try {
+    if (!userRow || !userRow.id || !userRow.created_at) return;
+    if (revisitLoggedCache.has(userRow.id)) return;
+    const createdAt = new Date(userRow.created_at).getTime();
+    if (!Number.isFinite(createdAt)) return;
+    const now = Date.now();
+    const elapsed = now - createdAt;
+    const dayDiff = kstDayNumber(now) - kstDayNumber(createdAt);
+    if (elapsed <= 0 || elapsed > REVISIT_WINDOW_MS || dayDiff < 1) return;
+    const existing = db
+      .prepare("SELECT 1 AS x FROM events WHERE type = 'revisit' AND user_id = ? LIMIT 1")
+      .get(userRow.id);
+    if (!existing) {
+      logEvent("revisit", userRow.id, { days_since_signup: dayDiff });
+    }
+    revisitLoggedCache.add(userRow.id);
+  } catch {
+    // 지표 기록 실패가 본 요청을 실패시키지 않습니다.
+  }
+}
+
 function getSessionUser(req) {
   const token = parseCookies(req)[SESSION_COOKIE];
   if (!token) return null;
@@ -1210,6 +1256,8 @@ function getSessionUser(req) {
   }
   // 탈퇴한 계정의 기존 세션은 무효 처리합니다.
   if (row.withdrawn_at) return null;
+  // Phase T 재참여 지표: 가입 후 7일 안에 다른 날(KST) 처음 돌아온 세션이면 1회 기록합니다.
+  maybeLogRevisit(row);
   return row;
 }
 
@@ -2648,15 +2696,41 @@ function handleMasterUpdateMembership(req, res, userId, body) {
 }
 
 // ---------------------------------------------------------------------------
-// 논총 수록 후보 조회 (마스터 전용, 2027-01-01 PR #6)
+// 페이지네이션 헬퍼 (2027-01-02 PR #7): limit 기본값·최대값 캡, offset 보정
+// 잘못된 값(숫자가 아님)은 기본값으로, 범위를 벗어난 값은 경계값으로 보정합니다.
+// ---------------------------------------------------------------------------
+function parsePagination(searchParams, options) {
+  const opts = options || {};
+  const defaultLimit = opts.defaultLimit || 50;
+  const maxLimit = opts.maxLimit || 200;
+  let limit = defaultLimit;
+  let offset = 0;
+  const rawLimit = searchParams ? searchParams.get("limit") : null;
+  if (rawLimit !== null && String(rawLimit).trim() !== "") {
+    const n = Number(rawLimit);
+    if (Number.isFinite(n)) limit = Math.min(maxLimit, Math.max(1, Math.floor(n)));
+  }
+  const rawOffset = searchParams ? searchParams.get("offset") : null;
+  if (rawOffset !== null && String(rawOffset).trim() !== "") {
+    const n = Number(rawOffset);
+    if (Number.isFinite(n)) offset = Math.max(0, Math.floor(n));
+  }
+  return { limit, offset };
+}
+
+// ---------------------------------------------------------------------------
+// 논총 수록 후보 조회 (마스터 전용, 2027-01-01 PR #6 / 페이지네이션 2027-01-02 PR #7)
 // CMP-R05·SPEC("논총 제외는 nontong_consent=false 글 필터"): 논총 2차활용 동의자 글만 서버 쿼리
 // (q.anthologyCandidates)에서 강제로 선별합니다. 필터는 요청 시점의 DB 상태를 그대로 읽으므로
 // 동의 철회·재동의, 운영자 숨김, 탈퇴가 다음 조회에 바로 반영됩니다.
 // 논총 발행(PDF/ePub 제작·편집) 자체는 아직 구현 전이며, 이 API는 발행 전 후보 목록 조회만 합니다.
 // 응답에는 작성자 이메일을 넣지 않고 닉네임·동의 시각까지만 내려줍니다.
+// 페이지네이션: limit(기본 50·최대 200)·offset. 기존 호출은 candidates만 읽으므로 하위 호환됩니다.
+// 참고: 동의 철회 이력(nontong_consented_at을 NULL로 지우는 현행) 보관 여부는 법무/PM 확정 전이라
+// 스키마를 바꾸지 않고 주석으로만 남깁니다.
 // ---------------------------------------------------------------------------
-function listAnthologyCandidates() {
-  return q.anthologyCandidates.all().map((row) => ({
+function listAnthologyCandidates(limit, offset) {
+  return q.anthologyCandidates.all(limit, offset).map((row) => ({
     postId: row.id,
     agendaKey: row.agenda_key,
     agendaTitle: (AGENDAS_BY_KEY.get(row.agenda_key) || {}).title || null,
@@ -2667,12 +2741,312 @@ function listAnthologyCandidates() {
   }));
 }
 
-function handleMasterAnthologyCandidates(req, res) {
+function handleMasterAnthologyCandidates(req, res, searchParams) {
   const master = requireMaster(req);
-  const candidates = listAnthologyCandidates();
+  const { limit, offset } = parsePagination(searchParams, { defaultLimit: 50, maxLimit: 200 });
+  const total = q.anthologyCandidatesCount.get().c;
+  const candidates = listAnthologyCandidates(limit, offset);
   // 누가 언제 후보 목록을 열람했는지 이벤트 로그에 남깁니다(개인정보·글 본문은 넣지 않고 건수만).
-  logEvent("anthology_candidates_viewed", master.id, { count: candidates.length });
-  sendJson(res, 200, { candidates });
+  logEvent("anthology_candidates_viewed", master.id, { count: candidates.length, total, limit, offset });
+  sendJson(res, 200, { candidates, total, limit, offset, hasMore: offset + candidates.length < total });
+}
+
+// ---------------------------------------------------------------------------
+// 신고·모더레이션 관리자 API (마스터 전용, 2027-01-02 PR #7)
+// - 상태값은 SPEC의 reports.status 값(received/hidden/dismissed)을 그대로 씁니다.
+//   received(접수) → hidden(임시조치=숨김) → dismissed(복원·기각 후 종결)
+// - 같은 대상(target_type+target_id)의 신고는 하나의 사건으로 묶어 같은 상태끼리 일괄 전이합니다(런북 §1.5·§4.1).
+// - 모든 열람·상태 변경은 events에 감사 로그로 남기며, 글 본문·이메일·신고자 식별정보는 넣지 않습니다.
+// - 신고자 id/닉네임/이메일은 응답에도 넣지 않습니다(불필요한 개인정보 제외).
+// - 영구 삭제 확정(행 삭제·본문 비움)은 되돌릴 수 없어 API로 제공하지 않고 런북 §4.3 수동 절차로 남깁니다.
+// ---------------------------------------------------------------------------
+const REPORT_STATUSES = ["received", "hidden", "dismissed"];
+const REPORT_ACTIONS = ["hide", "dismiss", "restore"];
+const REPORT_ACTION_TRANSITION = {
+  hide: { from: "received", to: "hidden" },
+  dismiss: { from: "received", to: "dismissed" },
+  restore: { from: "hidden", to: "dismissed" },
+};
+const REPORT_LIST_LIMIT_DEFAULT = 50;
+const REPORT_LIST_LIMIT_MAX = 200;
+
+function parseReportListQuery(searchParams) {
+  let status = "";
+  if (searchParams && searchParams.get("status") !== null) {
+    status = String(searchParams.get("status")).trim();
+    if (status && !REPORT_STATUSES.includes(status)) {
+      throw new HttpError(400, "신고 상태 필터가 올바르지 않습니다.");
+    }
+  }
+  let reason = "";
+  if (searchParams && searchParams.get("reason") !== null) {
+    reason = String(searchParams.get("reason")).trim();
+    if (reason.length > 500) {
+      throw new HttpError(400, "신고 사유 필터가 올바르지 않습니다.");
+    }
+  }
+  const { limit, offset } = parsePagination(searchParams, {
+    defaultLimit: REPORT_LIST_LIMIT_DEFAULT,
+    maxLimit: REPORT_LIST_LIMIT_MAX,
+  });
+  return { status, reason, limit, offset };
+}
+
+function adminAuthorNickname(plain, enc, withdrawnAt) {
+  if (withdrawnAt) return WITHDRAWN_DISPLAY_NAME;
+  return decryptField(enc) || plain || "알 수 없음";
+}
+
+function reportRowToAdminItem(row) {
+  let target;
+  if (row.target_type === "post") {
+    const exists = !!row.post_id;
+    const agendaKey = exists ? row.post_agenda_key || null : null;
+    target = {
+      type: "post",
+      id: row.target_id,
+      exists,
+      hidden: exists ? !!row.post_hidden_at : false,
+      hiddenBy: exists ? row.post_hidden_by || null : null,
+      body: exists ? row.post_body : null,
+      authorNickname: exists
+        ? adminAuthorNickname(row.post_author_nickname, row.post_author_nickname_enc, row.post_author_withdrawn_at)
+        : null,
+      agendaKey,
+      agendaTitle: agendaKey ? (AGENDAS_BY_KEY.get(agendaKey) || {}).title || null : null,
+      postId: null,
+      parentHidden: false,
+      createdAt: exists ? row.post_created_at : null,
+    };
+  } else {
+    const exists = !!row.reply_id;
+    const agendaKey = exists ? row.reply_parent_agenda_key || null : null;
+    const hidden = exists ? !!row.reply_hidden_at : false;
+    target = {
+      type: "reply",
+      id: row.target_id,
+      exists,
+      hidden,
+      // replies에는 hidden_by 컬럼이 없고, hidden_at은 관리자 숨김 API만 기록합니다.
+      hiddenBy: hidden ? "admin" : null,
+      body: exists ? row.reply_body : null,
+      authorNickname: exists
+        ? adminAuthorNickname(row.reply_author_nickname, row.reply_author_nickname_enc, row.reply_author_withdrawn_at)
+        : null,
+      agendaKey,
+      agendaTitle: agendaKey ? (AGENDAS_BY_KEY.get(agendaKey) || {}).title || null : null,
+      postId: exists ? row.reply_post_id || null : null,
+      parentHidden: exists ? !!row.reply_parent_hidden_at : false,
+      createdAt: exists ? row.reply_created_at : null,
+    };
+  }
+  return {
+    id: row.id,
+    targetType: row.target_type,
+    targetId: row.target_id,
+    reason: row.reason,
+    status: row.status,
+    createdAt: row.created_at,
+    target,
+  };
+}
+
+const REPORT_ADMIN_SELECT_SQL = `
+  SELECT r.id, r.target_type, r.target_id, r.reason, r.status, r.created_at,
+         p.id AS post_id, p.agenda_key AS post_agenda_key, p.body AS post_body,
+         p.hidden_at AS post_hidden_at, p.hidden_by AS post_hidden_by, p.created_at AS post_created_at,
+         pu.nickname AS post_author_nickname, pu.nickname_enc AS post_author_nickname_enc, pu.withdrawn_at AS post_author_withdrawn_at,
+         rp.id AS reply_id, rp.post_id AS reply_post_id, rp.body AS reply_body,
+         rp.hidden_at AS reply_hidden_at, rp.created_at AS reply_created_at,
+         ru.nickname AS reply_author_nickname, ru.nickname_enc AS reply_author_nickname_enc, ru.withdrawn_at AS reply_author_withdrawn_at,
+         pp.hidden_at AS reply_parent_hidden_at, pp.agenda_key AS reply_parent_agenda_key
+  FROM reports r
+  LEFT JOIN posts p ON r.target_type = 'post' AND p.id = r.target_id
+  LEFT JOIN users pu ON pu.id = p.user_id
+  LEFT JOIN replies rp ON r.target_type = 'reply' AND rp.id = r.target_id
+  LEFT JOIN users ru ON ru.id = rp.user_id
+  LEFT JOIN posts pp ON rp.post_id = pp.id
+`;
+
+function handleMasterReports(req, res, searchParams) {
+  const master = requireMaster(req);
+  const { status, reason, limit, offset } = parseReportListQuery(searchParams);
+  const where = ["1 = 1"];
+  const params = [];
+  if (status) {
+    where.push("r.status = ?");
+    params.push(status);
+  }
+  if (reason) {
+    where.push("r.reason = ?");
+    params.push(reason);
+  }
+  const whereSql = where.join(" AND ");
+  const total = db.prepare(`SELECT COUNT(*) AS c FROM reports r WHERE ${whereSql}`).get(...params).c;
+  const rows = db
+    .prepare(`${REPORT_ADMIN_SELECT_SQL} WHERE ${whereSql} ORDER BY r.created_at DESC, r.id DESC LIMIT ? OFFSET ?`)
+    .all(...params, limit, offset);
+  const reports = rows.map(reportRowToAdminItem);
+  // 열람 감사 로그: 누가 언제 어떤 필터로 몇 건을 봤는지만 남깁니다(본문·이메일·필터 원문 텍스트 없음).
+  logEvent("master_reports_viewed", master.id, {
+    count: reports.length,
+    total,
+    limit,
+    offset,
+    status_filter: status || null,
+    reason_filtered: !!reason,
+  });
+  sendJson(res, 200, { reports, total, limit, offset, hasMore: offset + reports.length < total });
+}
+
+function handleMasterReportAction(req, res, reportId, body) {
+  const master = requireMaster(req);
+  const action = typeof body.action === "string" ? body.action.trim() : "";
+  if (!REPORT_ACTIONS.includes(action)) {
+    throw new HttpError(400, "조치 값이 올바르지 않습니다. (hide, dismiss, restore)");
+  }
+  const report = db.prepare("SELECT * FROM reports WHERE id = ?").get(reportId);
+  if (!report) throw new HttpError(404, "찾을 수 없는 신고입니다.");
+  const rule = REPORT_ACTION_TRANSITION[action];
+  if (report.status !== rule.from) {
+    throw new HttpError(
+      409,
+      action === "restore"
+        ? "임시조치(숨김) 상태의 신고만 복원할 수 있습니다."
+        : "접수 상태의 신고만 처리할 수 있습니다."
+    );
+  }
+
+  // 대상 존재·상태 확인 (상태 변경 전에 검증)
+  if (report.target_type === "post") {
+    const post = q.postById.get(report.target_id) || null;
+    if (!post) throw new HttpError(409, "신고 대상 글을 찾을 수 없어 처리할 수 없습니다.");
+    if (post.hidden_by === "withdraw_destroy") {
+      throw new HttpError(409, "탈퇴로 파기된 글은 숨김·복원 대상이 아닙니다.");
+    }
+    if (action === "restore" && !post.hidden_at) {
+      throw new HttpError(409, "이미 숨김이 해제된 글입니다.");
+    }
+  } else if (report.target_type === "reply") {
+    const reply = q.replyWithPostAgenda.get(report.target_id) || null;
+    if (!reply) throw new HttpError(409, "신고 대상 대댓글을 찾을 수 없어 처리할 수 없습니다.");
+    if (action === "restore" && !reply.hidden_at) {
+      throw new HttpError(409, "이미 숨김이 해제된 대댓글입니다.");
+    }
+  } else {
+    throw new HttpError(400, "신고 대상 종류가 올바르지 않습니다.");
+  }
+
+  const now = nowIso();
+  let affected = 0;
+  db.exec("BEGIN");
+  try {
+    if (action === "hide") {
+      if (report.target_type === "post") q.hidePost.run(now, report.target_id);
+      else q.hideReply.run(now, report.target_id);
+    } else if (action === "restore") {
+      if (report.target_type === "post") {
+        db.prepare("UPDATE posts SET hidden_at = NULL, hidden_by = NULL WHERE id = ?").run(report.target_id);
+      } else {
+        db.prepare("UPDATE replies SET hidden_at = NULL WHERE id = ?").run(report.target_id);
+      }
+    }
+    // 같은 대상의 신고는 하나의 사건으로 묶어 같은 상태끼리 일괄 전이합니다 (런북 §1.5·§4.1).
+    const updated = db
+      .prepare("UPDATE reports SET status = ? WHERE target_type = ? AND target_id = ? AND status = ?")
+      .run(rule.to, report.target_type, report.target_id, rule.from);
+    affected = updated.changes || 0;
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // 무시
+    }
+    throw err;
+  }
+
+  const targetAfter =
+    report.target_type === "post"
+      ? q.postById.get(report.target_id)
+      : q.replyWithPostAgenda.get(report.target_id);
+  const targetHiddenAfter = !!(targetAfter && targetAfter.hidden_at);
+  // 상태 변경 감사 로그: 행위자(master)와 전이 결과만 남기고 본문·이메일은 넣지 않습니다.
+  logEvent("master_report_action", master.id, {
+    report_id: report.id,
+    action,
+    target_type: report.target_type,
+    target_id: report.target_id,
+    from_status: rule.from,
+    to_status: rule.to,
+    affected_reports: affected,
+  });
+  sendJson(res, 200, {
+    ok: true,
+    action,
+    report: { id: report.id, status: rule.to },
+    target: { type: report.target_type, id: report.target_id, hidden: targetHiddenAfter },
+    affectedReports: affected,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Phase T 핵심 지표 집계 (마스터 전용, 2027-01-02 PR #7)
+// 기존 events에 이미 기록되는 이벤트를 중복 기록하지 않고 그대로 재집계합니다.
+// - agenda_post      : reflection_created(사색 글) + reply_created(대댓글) — 기존 이벤트 재집계
+// - preorder_interest: application_received(무료체험 신청 = 유료 전환 관심의 실제 신호) — 기존 이벤트 재집계
+// - revisit          : PR #7에서 새로 기록(가입 후 7일 안, 가입일과 다른 날(KST) 첫 재방문, 사용자당 1회)
+// - signup / withdrawal : 기존 signup·user_withdrawn 이벤트 재집계
+// 개인정보 최소화: 사용자 id·이메일·IP·본문은 응답에 넣지 않고 건수만 계산합니다.
+// 주의: 탈퇴 시 withdrawUser가 해당 사용자의 events.user_id를 NULL로 익명화하므로 distinct users는 탈퇴자를 제외합니다.
+// ---------------------------------------------------------------------------
+function parseMetricsDays(searchParams) {
+  const raw = searchParams ? searchParams.get("days") : null;
+  let days = 28; // Phase T 4주 시험 기본 창
+  if (raw !== null && String(raw).trim() !== "") {
+    const n = Number(raw);
+    if (Number.isFinite(n)) days = Math.min(365, Math.max(1, Math.floor(n)));
+  }
+  return days;
+}
+
+function handleMasterMetrics(req, res, searchParams) {
+  const master = requireMaster(req);
+  const days = parseMetricsDays(searchParams);
+  const until = nowIso();
+  const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+  const countByType = db.prepare(
+    "SELECT COUNT(*) AS c, COUNT(DISTINCT user_id) AS u FROM events WHERE type = ? AND created_at >= ?"
+  );
+  const signup = countByType.get("signup", since);
+  const reflections = countByType.get("reflection_created", since);
+  const replies = countByType.get("reply_created", since);
+  const revisit = countByType.get("revisit", since);
+  const applications = countByType.get("application_received", since);
+  const withdrawals = countByType.get("user_withdrawn", since);
+  const agendaAuthors = db
+    .prepare(
+      "SELECT COUNT(DISTINCT user_id) AS u FROM events WHERE type IN ('reflection_created', 'reply_created') AND created_at >= ?"
+    )
+    .get(since).u;
+  const activeUsers = db
+    .prepare("SELECT COUNT(DISTINCT user_id) AS u FROM events WHERE created_at >= ? AND user_id IS NOT NULL")
+    .get(since).u;
+  logEvent("master_metrics_viewed", master.id, { days });
+  sendJson(res, 200, {
+    window: { days, since, until },
+    signup: { events: signup.c, users: signup.u },
+    agenda_post: {
+      total: reflections.c + replies.c,
+      reflections: reflections.c,
+      replies: replies.c,
+      authors: agendaAuthors,
+    },
+    revisit: { events: revisit.c, users: revisit.u },
+    preorder_interest: { applications: applications.c },
+    withdrawal: { events: withdrawals.c },
+    active_users: activeUsers,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -3081,6 +3455,8 @@ function matchApiRoute(method, pathname) {
     "/api/users/me/agenda-proposals": ["GET", "POST"],
     "/api/master/agenda-proposals": ["GET"],
     "/api/master/anthology/candidates": ["GET"],
+    "/api/master/reports": ["GET"],
+    "/api/master/metrics": ["GET"],
     "/api/users/me/withdraw": ["POST"],
     "/api/agendas": ["GET"],
     "/api/reports": ["POST"],
@@ -3102,6 +3478,9 @@ function matchApiRoute(method, pathname) {
   m = pathname.match(/^\/api\/master\/agenda-proposals\/([^/]+)\/review$/);
   if (m) return { methods: ["POST"], name: "masterReviewProposal", params: [decodeSegment(m[1])] };
 
+  m = pathname.match(/^\/api\/master\/reports\/([^/]+)\/action$/);
+  if (m) return { methods: ["POST"], name: "masterReportAction", params: [decodeSegment(m[1])] };
+
   m = pathname.match(/^\/api\/master\/members\/([^/]+)\/membership$/);
   if (m) return { methods: ["PATCH"], name: "masterUpdateMembership", params: [decodeSegment(m[1])] };
 
@@ -3117,7 +3496,7 @@ function matchApiRoute(method, pathname) {
   return null;
 }
 
-async function handleApi(req, res, pathname) {
+async function handleApi(req, res, pathname, searchParams) {
   const method = req.method || "GET";
   const route = matchApiRoute(method, pathname);
   if (!route) {
@@ -3201,7 +3580,16 @@ async function handleApi(req, res, pathname) {
       handleMasterProposals(req, res);
       return;
     case "/api/master/anthology/candidates":
-      handleMasterAnthologyCandidates(req, res);
+      handleMasterAnthologyCandidates(req, res, searchParams);
+      return;
+    case "/api/master/reports":
+      handleMasterReports(req, res, searchParams);
+      return;
+    case "masterReportAction":
+      handleMasterReportAction(req, res, route.params[0], body);
+      return;
+    case "/api/master/metrics":
+      handleMasterMetrics(req, res, searchParams);
       return;
     case "masterReviewProposal":
       handleMasterReviewProposal(req, res, route.params[0], body);
@@ -3553,7 +3941,7 @@ async function handleRequest(req, res) {
   if (pathname.length > 1) pathname = pathname.replace(/\/+$/, "") || "/";
 
   if (pathname === "/api" || pathname.startsWith("/api/")) {
-    await handleApi(req, res, pathname);
+    await handleApi(req, res, pathname, url.searchParams);
   } else {
     handleStatic(req, res, pathname);
   }

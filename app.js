@@ -341,7 +341,7 @@ function renderProfile() {
   loadNontongConsentState();
   loadWithdrawalPosts();
   loadMyCommentedAgendas("preview");
-  if (currentUser && currentUser.isMaster) { loadMasterMembers(); loadMasterProposals(); }
+  if (currentUser && currentUser.isMaster) { loadMasterMembers(); loadMasterProposals(); loadAdminReports(); loadMasterMetrics(); }
 }
 
 function loadMyCommentedAgendas(mode) {
@@ -1981,7 +1981,208 @@ function bindMasterProposalActions() {
 
 function bindMaster() {
   var refresh = $("#master-refresh-btn");
-  if (refresh) refresh.addEventListener("click", function () { loadMasterMembers(); loadMasterProposals(); });
+  if (refresh) refresh.addEventListener("click", function () { loadMasterMembers(); loadMasterProposals(); loadAdminReports(); loadMasterMetrics(); });
+  var metricsRefresh = $("#master-metrics-refresh");
+  if (metricsRefresh) metricsRefresh.addEventListener("click", loadMasterMetrics);
+  bindAdminReports();
+}
+
+// --------------------------------------------------------------------------
+// 마스터: 신고·모더레이션 관리 (2027-01-02 PR #7)
+// - 서버 상태값(received/hidden/dismissed)을 그대로 쓰고, 화면 라벨만 한국어로 표시합니다.
+// - 신고자 정보·이메일은 서버가 내려주지 않으며 이 화면도 표시하지 않습니다.
+// - 숨김·복원 후에는 아젠다 행 상태 캐시를 다시 불러옵니다.
+// --------------------------------------------------------------------------
+var adminReportsState = { limit: 20, offset: 0, total: 0, items: [], hasMore: false };
+
+var ADMIN_REPORT_STATUS_LABELS = {
+  received: "접수",
+  hidden: "임시조치(숨김)",
+  dismissed: "종결(기각·복원)"
+};
+
+var ADMIN_REPORT_TARGET_LABELS = { post: "사색 글", reply: "대댓글" };
+
+function adminReportStatusLabel(status) {
+  return ADMIN_REPORT_STATUS_LABELS[status] || status || "";
+}
+
+function loadAdminReports() {
+  var box = $("#admin-reports");
+  var error = $("#admin-reports-error");
+  if (!box || !currentUser || !currentUser.isMaster) return;
+  if (error) error.textContent = "";
+  var params = ["limit=" + encodeURIComponent(adminReportsState.limit), "offset=" + encodeURIComponent(adminReportsState.offset)];
+  var statusSel = $("#admin-report-status");
+  var reasonSel = $("#admin-report-reason");
+  if (statusSel && statusSel.value) params.push("status=" + encodeURIComponent(statusSel.value));
+  if (reasonSel && reasonSel.value) params.push("reason=" + encodeURIComponent(reasonSel.value));
+  box.innerHTML = '<p class="field-hint">신고 목록을 불러오는 중입니다…</p>';
+  api("/api/master/reports?" + params.join("&"))
+    .then(function (data) {
+      var items = data && Array.isArray(data.reports) ? data.reports : [];
+      adminReportsState.items = items;
+      adminReportsState.total = data && typeof data.total === "number" ? data.total : items.length;
+      adminReportsState.hasMore = !!(data && data.hasMore);
+      renderAdminReports(items);
+      renderAdminReportsPager();
+    })
+    .catch(function (err) {
+      if (isAuthExpired(err)) { handleSessionExpired(); return; }
+      box.innerHTML = '<p class="field-hint">신고 목록을 불러오지 못했습니다.</p>';
+      if (error) error.textContent = errorMessage(err);
+    });
+}
+
+function renderAdminReports(items) {
+  var box = $("#admin-reports");
+  if (!box) return;
+  if (!items.length) {
+    box.innerHTML = '<p class="field-hint">조건에 맞는 신고가 없습니다.</p>';
+    return;
+  }
+  var html = '<div class="admin-table-wrap"><table class="admin-table"><thead><tr>' +
+    "<th>접수 시각</th><th>사유</th><th>대상</th><th>상태</th><th>조치</th>" +
+    "</tr></thead><tbody>";
+  items.forEach(function (r) {
+    var t = r.target || {};
+    var targetLabel = ADMIN_REPORT_TARGET_LABELS[r.targetType] || r.targetType || "대상";
+    if (t.hidden) targetLabel += " · 숨김";
+    var bodyText = t.exists ? String(t.body == null ? "" : t.body) : "(대상이 삭제되었습니다)";
+    var snippet = bodyText.length > 140 ? bodyText.slice(0, 140) + "…" : bodyText;
+    html += '<tr data-report-row="' + esc(r.id) + '">';
+    html += "<td>" + esc(formatDate(r.createdAt)) + "</td>";
+    html += "<td>" + esc(r.reason || "(사유 없음)") + "</td>";
+    html += '<td><div class="admin-report-target">' + esc(targetLabel) + "</div>";
+    if (t.exists) {
+      html += '<div class="field-hint">' + esc(t.authorNickname || "") + (t.agendaTitle ? " · " + esc(t.agendaTitle) : "") + "</div>";
+      html += '<div class="admin-report-body">' + esc(snippet) + "</div>";
+      if (r.targetType === "reply" && t.parentHidden) html += '<div class="field-hint">원글도 숨김 상태입니다.</div>';
+    }
+    html += "</td>";
+    html += '<td><span class="admin-badge admin-badge--' + esc(r.status) + '">' + esc(adminReportStatusLabel(r.status)) + "</span></td>";
+    html += '<td><div class="admin-report-actions">';
+    if (r.status === "received") {
+      html += '<button type="button" class="btn btn--secondary btn--small" data-report-action="hide" data-action-report-id="' + esc(r.id) + '">숨김</button>';
+      html += '<button type="button" class="btn btn--ghost btn--small" data-report-action="dismiss" data-action-report-id="' + esc(r.id) + '">기각</button>';
+    } else if (r.status === "hidden") {
+      html += '<button type="button" class="btn btn--secondary btn--small" data-report-action="restore" data-action-report-id="' + esc(r.id) + '">복원</button>';
+    } else {
+      html += '<span class="field-hint">처리 완료</span>';
+    }
+    html += "</div></td></tr>";
+  });
+  html += "</tbody></table></div>";
+  box.innerHTML = html;
+  bindAdminReportActions();
+}
+
+function renderAdminReportsPager() {
+  var page = $("#admin-reports-page");
+  var prev = $("#admin-reports-prev");
+  var next = $("#admin-reports-next");
+  var start = adminReportsState.total === 0 ? 0 : adminReportsState.offset + 1;
+  var end = adminReportsState.offset + adminReportsState.items.length;
+  if (page) {
+    page.textContent = adminReportsState.total === 0
+      ? "신고 0건"
+      : start + "–" + end + " / 전체 " + adminReportsState.total + "건";
+  }
+  if (prev) prev.hidden = adminReportsState.offset <= 0;
+  if (next) next.hidden = !adminReportsState.hasMore;
+}
+
+function bindAdminReportActions() {
+  var error = $("#admin-reports-error");
+  var status = $("#admin-reports-status");
+  function fail(message) { if (error) error.textContent = message; if (status) status.textContent = ""; }
+  function done(message) { if (error) error.textContent = ""; if (status) status.textContent = message; }
+  $$("[data-report-action]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var action = btn.getAttribute("data-report-action");
+      var id = btn.getAttribute("data-action-report-id");
+      if (!id || !action) return;
+      var confirmText = action === "hide"
+        ? "이 신고의 대상을 숨김(임시조치) 처리하시겠습니까? 같은 대상의 접수된 신고도 함께 처리됩니다."
+        : action === "dismiss"
+          ? "이 신고를 기각(조치 없음) 처리하시겠습니까?"
+          : "숨김을 해제하고 대상을 복원하시겠습니까? 숨김 처리된 신고는 종결됩니다.";
+      if (!window.confirm(confirmText)) return;
+      btn.disabled = true;
+      api("/api/master/reports/" + encodeURIComponent(id) + "/action", { method: "POST", body: { action: action } })
+        .then(function () {
+          done(action === "hide" ? "임시조치(숨김)로 처리했습니다." : action === "dismiss" ? "신고를 기각했습니다." : "숨김을 해제하고 복원했습니다.");
+          loadAdminReports();
+          if (action === "hide" || action === "restore") refreshAgendaViews();
+        })
+        .catch(function (err) {
+          btn.disabled = false;
+          if (isAuthExpired(err)) { handleSessionExpired(); return; }
+          fail(errorMessage(err));
+          // 409(이미 처리된 신고 등)면 최신 상태를 다시 그립니다.
+          loadAdminReports();
+        });
+    });
+  });
+}
+
+function bindAdminReports() {
+  var refresh = $("#admin-reports-refresh");
+  if (refresh) refresh.addEventListener("click", function () { adminReportsState.offset = 0; loadAdminReports(); });
+  var statusSel = $("#admin-report-status");
+  if (statusSel) statusSel.addEventListener("change", function () { adminReportsState.offset = 0; loadAdminReports(); });
+  var reasonSel = $("#admin-report-reason");
+  if (reasonSel) reasonSel.addEventListener("change", function () { adminReportsState.offset = 0; loadAdminReports(); });
+  var prev = $("#admin-reports-prev");
+  if (prev) {
+    prev.addEventListener("click", function () {
+      adminReportsState.offset = Math.max(0, adminReportsState.offset - adminReportsState.limit);
+      loadAdminReports();
+    });
+  }
+  var next = $("#admin-reports-next");
+  if (next) {
+    next.addEventListener("click", function () {
+      if (!adminReportsState.hasMore) return;
+      adminReportsState.offset += adminReportsState.limit;
+      loadAdminReports();
+    });
+  }
+}
+
+// 마스터: Phase T 핵심 지표 요약 (GET /api/master/metrics, 최근 28일)
+function loadMasterMetrics() {
+  var box = $("#master-metrics");
+  if (!box || !currentUser || !currentUser.isMaster) return;
+  box.innerHTML = '<p class="field-hint">지표를 불러오는 중입니다…</p>';
+  api("/api/master/metrics")
+    .then(function (data) {
+      var w = (data && data.window) || {};
+      var s = (data && data.signup) || {};
+      var a = (data && data.agenda_post) || {};
+      var rv = (data && data.revisit) || {};
+      var p = (data && data.preorder_interest) || {};
+      var wd = (data && data.withdrawal) || {};
+      var rows = [
+        ["기간", "최근 " + esc(w.days || 28) + "일"],
+        ["가입", esc(s.events || 0) + "건"],
+        ["아젠다 글·댓글", esc(a.total || 0) + "건 (사색 " + esc(a.reflections || 0) + " · 대댓글 " + esc(a.replies || 0) + ", 작성자 " + esc(a.authors || 0) + "명)"],
+        ["재참여 (revisit)", esc(rv.users || 0) + "명"],
+        ["유료 전환 관심 (무료체험 신청)", esc(p.applications || 0) + "건"],
+        ["탈퇴", esc(wd.events || 0) + "건"],
+        ["활동 회원", esc((data && data.active_users) || 0) + "명"]
+      ];
+      var html = '<table class="ledger"><tbody>';
+      rows.forEach(function (row) {
+        html += '<tr><th scope="row">' + row[0] + "</th><td>" + row[1] + "</td></tr>";
+      });
+      html += "</tbody></table>";
+      box.innerHTML = html;
+    })
+    .catch(function (err) {
+      if (isAuthExpired(err)) { handleSessionExpired(); return; }
+      box.innerHTML = '<p class="form-error" role="alert">' + esc(errorMessage(err)) + "</p>";
+    });
 }
 
 // --------------------------------------------------------------------------
