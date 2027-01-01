@@ -1383,6 +1383,120 @@ async function main() {
     );
   }
 
+  // --- PR #6: 논총 2차활용 동의자 서버 필터 (마스터 전용 후보 조회) ---
+  {
+    // 논총 발행(PDF/ePub) 자체는 아직 없고, 발행 전 후보 목록을 서버 쿼리에서 동의자 글만 골라 내려주는지 검증합니다.
+    // 포함 조건: 글 숨김 아님 + 작성자 논총 동의(nontong_consent=1) + 탈퇴 아님 + 시드 샘플 아님.
+    // (한국어 제목·닉네임 확인을 위해 part2·part3 아젠다를 씁니다. 이 시점의 마스터는 방금 이메일 인증을 마친 계정입니다.)
+    const { DatabaseSync } = await import("node:sqlite");
+    const anthMaster = new Client(baseUrl);
+    const anthLogin = await anthMaster.post("/api/auth/login", { email: "master-smoke@example.com", password: "master-12" });
+    const anthStamp = Date.now();
+    const registerAnth = async (label, nickname, nontongConsent, agendaKey, body) => {
+      const client = new Client(baseUrl);
+      const email = `anth-${label}-${anthStamp}@example.com`;
+      const reg = await client.post("/api/auth/register", {
+        email,
+        password: "anth-password-12",
+        nickname,
+        termsConsent: true,
+        privacyConsent: true,
+        nontongConsent,
+        birthDate: "1990-03-03",
+      });
+      const refl = await client.post(`/api/agendas/${agendaKey}/reflections`, { body });
+      return { client, email, userId: reg.json?.user?.id || null, postId: refl.json?.reflection?.id || null, status: refl.status };
+    };
+    const anthYes = await registerAnth("yes", "논총동의작성자", true, "part2", "논총 동의자 필터 검증용 사색 글입니다. 동의한 작성자의 글입니다.");
+    const anthNo = await registerAnth("no", "논총미동의작성자", false, "part2", "논총 미동의 작성자의 사색 글입니다. 발행 후보에서 빠져야 합니다.");
+    const anthWithdraw = await registerAnth("withdraw", "논총탈퇴작성자", true, "part3", "탈퇴 뒤에도 익명으로 남는 사색 글입니다. 논총 후보에서는 빠져야 합니다.");
+    const anthHidden = await registerAnth("hidden", "논총숨김작성자", true, "part3", "운영자가 숨긴 사색 글입니다. 논총 후보에서 빠져야 합니다.");
+
+    const anonClient = new Client(baseUrl);
+    const guestCandidates = await anonClient.get("/api/master/anthology/candidates");
+    const memberCandidates = await anthYes.client.get("/api/master/anthology/candidates");
+    check(
+      "anthology filter: candidates endpoint is master-only (guest 401, member 403)",
+      anthLogin.status === 200 && guestCandidates.status === 401 && memberCandidates.status === 403,
+      `login=${anthLogin.status} guest=${guestCandidates.status} member=${memberCandidates.status}`
+    );
+
+    const firstCandidates = await anthMaster.get("/api/master/anthology/candidates");
+    const firstIds = (firstCandidates.json?.candidates || []).map((c) => c.postId);
+    const anthSample = (firstCandidates.json?.candidates || []).find((c) => c.postId === anthYes.postId);
+    check(
+      "anthology filter: only consenting authors' visible posts are listed (non-consenting and seed samples excluded)",
+      firstCandidates.status === 200 &&
+        anthYes.status === 201 && anthNo.status === 201 && anthWithdraw.status === 201 && anthHidden.status === 201 &&
+        firstIds.includes(anthYes.postId) &&
+        firstIds.includes(anthWithdraw.postId) &&
+        firstIds.includes(anthHidden.postId) &&
+        !firstIds.includes(anthNo.postId) &&
+        !firstIds.some((id) => typeof id === "string" && id.startsWith("seed-post-")) &&
+        !!anthSample &&
+        Object.keys(anthSample).sort().join(",") === "agendaKey,agendaTitle,authorNickname,body,createdAt,nontongConsentedAt,postId" &&
+        anthSample.agendaKey === "part2" &&
+        anthSample.agendaTitle === "2부 성과 사회와 프레카리아트" &&
+        anthSample.authorNickname === "논총동의작성자" &&
+        typeof anthSample.nontongConsentedAt === "string" &&
+        !firstCandidates.text.includes(anthYes.email) &&
+        !firstCandidates.text.includes("@example.com"),
+      `first=${firstCandidates.status} ids=${firstIds.join(",")} yes=${anthYes.postId} no=${anthNo.postId} reflStatuses=${anthYes.status}/${anthNo.status}/${anthWithdraw.status}/${anthHidden.status} sample=${JSON.stringify(anthSample)} raw=${firstCandidates.text.slice(0, 300)}`
+    );
+
+    // 동의 철회 → 다음 조회에서 즉시 제외, 재동의 → 다시 포함(별도 스냅샷 없이 요청 시점 DB 상태를 읽음).
+    const consentOff = await anthYes.client.patch("/api/users/me/nontong-consent", { nontongConsent: false });
+    const afterOff = await anthMaster.get("/api/master/anthology/candidates");
+    const offIds = (afterOff.json?.candidates || []).map((c) => c.postId);
+    const consentOn = await anthYes.client.patch("/api/users/me/nontong-consent", { nontongConsent: true });
+    const afterOn = await anthMaster.get("/api/master/anthology/candidates");
+    const onIds = (afterOn.json?.candidates || []).map((c) => c.postId);
+    check(
+      "anthology filter: consent withdrawal removes the post on the next query and re-consent restores it",
+      consentOff.status === 200 &&
+        consentOn.status === 200 &&
+        !offIds.includes(anthYes.postId) &&
+        offIds.includes(anthWithdraw.postId) &&
+        onIds.includes(anthYes.postId),
+      `off=${consentOff.status} on=${consentOn.status} offHas=${offIds.includes(anthYes.postId)} onHas=${onIds.includes(anthYes.postId)}`
+    );
+
+    // 운영자 숨김(관리자 토큰) → 후보에서 제외.
+    const anthHide = await guest.patch(
+      `/api/admin/posts/${anthHidden.postId}/hide`,
+      {},
+      { "x-admin-token": adminToken }
+    );
+    const afterHide = await anthMaster.get("/api/master/anthology/candidates");
+    const hideIds = (afterHide.json?.candidates || []).map((c) => c.postId);
+    check(
+      "anthology filter: admin-hidden post is excluded from candidates",
+      anthHide.status === 200 && afterHide.status === 200 && !hideIds.includes(anthHidden.postId) && hideIds.includes(anthYes.postId),
+      `hide=${anthHide.status} stillListed=${hideIds.includes(anthHidden.postId)} yesListed=${hideIds.includes(anthYes.postId)}`
+    );
+
+    // 작성자 탈퇴(글은 파기하지 않고 익명 보존) → 글이 남아 있어도 후보에서 제외.
+    const anthWithdrawRes = await anthWithdraw.client.post("/api/users/me/withdraw", { password: "anth-password-12" });
+    const afterWithdraw = await anthMaster.get("/api/master/anthology/candidates");
+    const withdrawIds = (afterWithdraw.json?.candidates || []).map((c) => c.postId);
+    const anthDb = new DatabaseSync(dbPath);
+    anthDb.exec("PRAGMA busy_timeout = 5000;");
+    const keptPost = anthDb.prepare("SELECT id, hidden_at, body FROM posts WHERE id = ?").get(anthWithdraw.postId);
+    const withdrawnAuthor = anthDb.prepare("SELECT nontong_consent, withdrawn_at FROM users WHERE id = ?").get(anthWithdraw.userId);
+    anthDb.close();
+    check(
+      "anthology filter: withdrawn author's kept post stays in DB but is excluded from candidates",
+      anthWithdrawRes.status === 200 &&
+        afterWithdraw.status === 200 &&
+        !!keptPost &&
+        keptPost.hidden_at === null &&
+        typeof keptPost.body === "string" && keptPost.body.length > 0 &&
+        !!withdrawnAuthor && typeof withdrawnAuthor.withdrawn_at === "string" && withdrawnAuthor.nontong_consent === 0 &&
+        !withdrawIds.includes(anthWithdraw.postId),
+      `withdraw=${anthWithdrawRes.status} kept=${!!keptPost} hiddenAt=${keptPost?.hidden_at} author=${JSON.stringify(withdrawnAuthor)} stillListed=${withdrawIds.includes(anthWithdraw.postId)}`
+    );
+  }
+
   {
     // no grandfathering: 기존 role='master' 행이라도 email_verified_at이 NULL이면 마스터 권한이 없습니다.
     const { DatabaseSync } = await import("node:sqlite");

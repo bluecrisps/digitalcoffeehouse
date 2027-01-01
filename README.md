@@ -90,6 +90,7 @@ npm test
 | POST | `/api/master/members/:userId/reset-password` | 마스터 전용 회원 비밀번호 리셋(마스터·탈퇴 계정 제외, 기존 세션 해제) |
 | GET | `/api/master/agenda-proposals` | 마스터 전용 어젠다 제안 목록 |
 | POST | `/api/master/agenda-proposals/:proposalId/review` | 마스터 전용 어젠다 제안 승인/거절 |
+| GET | `/api/master/anthology/candidates` | 마스터 전용 논총 수록 후보 목록. 논총 2차활용에 동의(`nontong_consent=1`)한 작성자의 공개 글만 서버 쿼리에서 선별합니다(숨김 글·탈퇴 계정·시드 샘플 제외, 작성자 이메일 미포함). 동의를 철회하면 다음 조회부터 빠집니다. 논총 발행(PDF/ePub) 자체는 아직 없습니다. |
 | PATCH | `/api/users/me/nickname` | 닉네임 변경. 가입 후 7일 이내 1회 즉시 변경, 이후 마지막 변경 기준 30일 쿨다운. |
 | PATCH | `/api/users/me/birth-date` | 생년월일이 없는 기존 계정의 1회 생년월일 입력(만 14세 이상). 이미 있으면 변경할 수 없습니다. |
 | PATCH | `/api/users/me/nontong-consent` | 논총 2차활용 동의 철회/재동의(`{nontongConsent: boolean}`). |
@@ -115,8 +116,17 @@ npm test
 
 ### 마스터 역할과 관리자 숨김의 구분
 
-- **마스터**: 세 조건을 모두 만족하는 계정입니다 — ① `role='master'` ② 현재 `MASTER_EMAIL`과 이메일 일치 ③ `email_verified_at` 존재(이메일 인증 완료). 가입 시 `role`은 항상 `user`이며, 가입만으로는 마스터가 되지 않습니다. 마스터는 로그인 세션으로 인증하고 회원 목록 조회, 멤버십 기간 조정, 회원 비밀번호 리셋(마스터 계정·탈퇴 계정 제외), 어젠다 제안 검토를 할 수 있습니다. `MASTER_EMAIL`을 설정하지 않으면 마스터 기능은 꺼집니다.
-- **관리자 숨김 API**: 마스터와 별개로 `ADMIN_TOKEN`을 `X-Admin-Token` 헤더로 검증합니다. 미설정 시 `503`, 잘못된 토큰은 `401`입니다.
+- **마스터**: 세 조건을 모두 만족하는 계정입니다 — ① `role='master'` ② 현재 `MASTER_EMAIL`과 이메일 일치 ③ `email_verified_at` 존재(이메일 인증 완료). 가입 시 `role`은 항상 `user`이며, 가입만으로는 마스터가 되지 않습니다. 마스터는 로그인 세션으로 인증하고 회원 목록 조회, 멤버십 기간 조정, 회원 비밀번호 리셋(마스터 계정·탈퇴 계정 제외), 어젠다 제안 검토, 논총 수록 후보 조회를 할 수 있습니다. `MASTER_EMAIL`을 설정하지 않으면 마스터 기능은 꺼집니다.
+- **관리자 숨김 API**: 마스터와 별개로 `ADMIN_TOKEN`을 `X-Admin-Token` 헤더로 검증합니다. 미설정 시 `503`, 잘못된 토큰은 `401`입니다. 신고 접수 → 임시조치(숨김) → 통지·소명 → 복원/삭제 결정 → 기록 보관의 운영 절차는 `pm/MODERATION-RUNBOOK.md`(초안, 외부 법률 검토 대기)에 정리했습니다.
+
+### 논총 2차활용 동의자 서버 필터 (마스터 전용 후보 조회, 2027-01-01 PR #6)
+
+- 논총 발행(PDF/ePub 제작·편집)은 아직 구현 전입니다. 발행 전 단계로, **논총에 실을 수 있는 글의 후보 목록**을 서버 쿼리(`q.anthologyCandidates`)에서 강제로 선별해 마스터에게만 내려줍니다(`GET /api/master/anthology/candidates`, 마스터 로그인 세션 필요 — 비로그인 401, 일반 회원 403).
+- **포함 조건(서버 쿼리, [사실])**: ① 글 숨김 아님(`posts.hidden_at IS NULL`) ② 작성자가 논총 2차활용에 동의(`users.nontong_consent = 1`) ③ 작성자가 탈퇴하지 않음(`users.withdrawn_at IS NULL`) ④ 시드 샘플 글이 아님(`seed-user-*`·`seed-post-*` — 화면에 「예시 글」로 표시되는 예시 데이터). 작성순 고정.
+- **동적 반영**: 필터는 별도 스냅샷 없이 요청 시점의 DB 상태를 읽습니다. 회원이 `PATCH /api/users/me/nontong-consent`로 동의를 철회(`false`)하면 다음 조회부터 바로 빠지고, 재동의하면 다시 포함됩니다. 운영자가 글을 숨기거나(`PATCH /api/admin/posts/:id/hide`) 작성자가 탈퇴하면 그 글은 후보에서 빠집니다(탈퇴 계정은 동의도 함께 해제됩니다).
+- **응답 필드**: `postId`·`agendaKey`·`agendaTitle`·`body`·`authorNickname`(현재 닉네임)·`createdAt`·`nontongConsentedAt`. **작성자 이메일은 넣지 않습니다.** 조회할 때마다 `events`에 `anthology_candidates_viewed`(마스터 id, 건수만)가 기록됩니다.
+- **현재 없는 것**: 논총 편집·발행·혜택, 발행 시점 닉네임 스냅샷 고정, 동의 이력 보관(철회 시 `nontong_consented_at`이 NULL로 지워지는 것은 현행 그대로), 후보 목록 화면(마스터 화면 없음 — API만).
+- **주의**: 시드 샘플 글은 위 필터에서 제외되지만, 실배포 DB에 시드 사용자(`seed-user-1`~`3`, `nontong_consent=1`)가 남아 있는 문제(CMP-R10)는 별도다. 배포 전 시드 포함 여부는 `pm/DEPLOYMENT-RUNBOOK.md` §9 · `compliance/COMPLIANCE-REVIEW.md` CMP-R10 참조.
 
 ### 마스터 승격(이메일 인증)
 
@@ -180,7 +190,7 @@ npm test
 - 실PG 결제 연동(정기결제, 빌링키, 카드 사전입력, 일할 환불 계산)
 - HTTPS 배포 등 상용 배포 환경 구축
 - 모더레이션 고도화(경고·정지 단계, 신고 검토 화면, 관리자 화면)
-- 논총 발행(PDF/ePub 제작, 동의자 글 선별과 혜택 설계)
+- 논총 발행(PDF/ePub 제작, 혜택 설계) — 2027-01-01 PR #6에서 **논총 수록 후보 조회 API**(`GET /api/master/anthology/candidates`, 동의자 서버 필터)만 먼저 구현했고, 발행 자체는 미구현입니다
 - 다중 페르소나 슬롯, AI 사고분석 리포트
 - B2B 스폰서십, 오프라인 살롱, 카페·원두·굿즈 연계
 
@@ -199,6 +209,9 @@ digital-coffeehouse-mvp/
     smoke-test.mjs      npm test 스모크 테스트
   .github/workflows/
     ci.yml              (미커밋) CI 템플릿 — PR #2 본문에 수록, GitHub 웹에서 수동 추가 전까지 자동 실행 안 됨
+  pm/
+    DEPLOYMENT-RUNBOOK.md  배포 런북(초안)
+    MODERATION-RUNBOOK.md  신고·임시조치 운영 런북(초안, 외부 법률 검토 대기)
   SPEC.md               확정 스펙
   .env.example          환경변수 예시
   README.md             이 문서
